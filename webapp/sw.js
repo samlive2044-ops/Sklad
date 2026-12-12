@@ -1,6 +1,6 @@
 "use strict";
 // Keeps the site itself available without internet. Data (/api) is never cached here.
-const CACHE = "sklad-shell-2";
+const CACHE = "sklad-shell-3";
 const SHELL = ["/", "/static/app.css", "/static/app.js", "/static/extra.js", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (e) => {
@@ -13,6 +13,10 @@ self.addEventListener("activate", (e) => {
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== "GET" || url.origin !== location.origin) return;
+  if (url.pathname.startsWith("/k/")) { // a personal address: without internet it shows the saved page
+    e.respondWith(fetch(e.request).catch(() => caches.match("/")));
+    return;
+  }
   if (!SHELL.includes(url.pathname) && !url.pathname.startsWith("/photo/")) return;
   // the network first, so an update of the program is seen at once
   e.respondWith(fetch(e.request).then((response) => {

@@ -476,7 +476,7 @@ function returnsPage() {
     uzumLine(),
     h("h2", null, `Из Uzum, ждут приёмки (${state.returns.waiting.length})`),
     state.returns.waiting.length ? state.returns.waiting.map(returnCard)
-      : h("div", { class: "card empty" }, state.uzum?.enabled ? "Новых возвратов из Uzum нет." : "Возвраты из Uzum появятся, когда будет задан ключ API."),
+      : h("div", { class: "card empty" }, state.uzum?.enabled ? "Новых возвратов из Uzum нет." : "Возвраты из Uzum появятся, когда добавите кабинет: Ещё → Кабинеты Uzum."),
     h("h2", null, "Принятые на склад"),
     field("Показать с даты", since), list,
   ];
@@ -498,6 +498,7 @@ async function morePage() {
     atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: () => go("reports") }, "Отчёты") : null,
     h("button", { class: "btn", type: "button", onclick: labelsForm }, "Этикетки"),
     atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => download("backup") }, "Скачать копию базы") : null)));
+  if (atLeast("owner")) blocks.push(await cabinetsBlock());
   blocks.push(h("div", { class: "card" }, h("b", null, "Excel"), h("div", { class: "actions" },
     h("button", { class: "btn", type: "button", onclick: () => download("stock") }, "Скачать остатки"),
     atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => download("template") }, "Шаблон для загрузки") : null,
@@ -608,7 +609,7 @@ function gate(message) {
   $("#nav").hidden = true;
   $("#main").style.margin = "0 auto";
   $("#main").replaceChildren(h("div", { class: "gate" }, h("h1", null, "Склад"), h("p", null, message),
-    h("p", { class: "sub" }, "С телефона: кнопка «Открыть склад» в боте. С компьютера: напишите боту /site.")));
+    h("p", { class: "sub" }, "С телефона: кнопка «Открыть склад» в боте. С компьютера: напишите боту /site, он пришлёт вашу постоянную ссылку.")));
 }
 
 // Other people work at the same time: update quietly, but never under someone's fingers.

@@ -135,6 +135,32 @@ async function priceForm(d) {
     }));
 }
 
+// ---------------------------------------------------------------- Uzum cabinets
+async function cabinetsBlock() {
+  const { cabinets } = await api("/api/uzum/accounts");
+  return h("div", { class: "card" }, h("b", null, "Кабинеты Uzum"),
+    cabinets.length ? cabinets.map((c) => h("div", { class: "head" },
+      h("div", null, h("b", null, c.name), h("span", { class: "sub" },
+        `магазинов: ${c.shops.length}` + (c.shops.length ? " — " + c.shops.join(", ") : "") + (c.fixed ? " · из настроек сервера" : ""))),
+      c.fixed ? null : h("button", { class: "btn danger", type: "button", onclick: async () => {
+        if (!confirm(`Убрать кабинет «${c.name}»? Его остатки Uzum пропадут из списка, товары склада останутся.`)) return;
+        try { await api("/api/uzum/accounts/delete", { name: c.name }); await loadMe(); } catch (e) { toast(e.message); }
+        refresh();
+      } }, "Убрать"))) : h("p", { class: "sub" }, "Пока ничего не подключено."),
+    h("button", { class: "btn primary", type: "button", onclick: cabinetForm }, "Добавить кабинет"));
+}
+function cabinetForm() {
+  const name = h("input", { placeholder: "например, ИП Алиев" });
+  const key = h("input", { type: "password", autocomplete: "off" });
+  openDialog("Новый кабинет Uzum", field("Название", name), field("API-ключ", key),
+    h("p", { class: "sub" }, "Где взять: seller.uzum.uz → Настройки → «Ключи API». Ключ хранится на вашем сервере и обратно не показывается."),
+    submit("Добавить", async () => {
+      const r = await api("/api/uzum/accounts", { name: name.value, key: key.value });
+      key.value = "";
+      await loadMe(); closeDialog(); toast(`Магазинов: ${r.shops.length}. Остатки загружаются, это несколько минут.`); refresh();
+    }));
+}
+
 // ---------------------------------------------------------------- reports
 const REPORTS = { movement: "Движение товаров", purchase: "Что заказать", profit: "Прибыль" };
 async function reportsPage() {

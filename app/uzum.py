@@ -66,6 +66,13 @@ async def post(session: aiohttp.ClientSession, token: str, path: str, body: dict
     return data
 
 
+async def fetch_shops(session, token: str) -> list[str]:
+    shops = await get(session, token, "/v1/shops")
+    if isinstance(shops, dict):
+        shops = shops.get("payload") or shops.get("shops") or []
+    return [clean(s.get("name") or s.get("id"), 80) for s in shops or []]
+
+
 def unwrap(data, key: str):
     if isinstance(data, dict) and key not in data and "payload" in data:
         data = data["payload"]
@@ -251,8 +258,66 @@ def apply(sklad: Sklad, account: str, rows: list[dict]) -> dict:
 
 class UzumSync:
     def __init__(self, sklad: Sklad, accounts: list[tuple[str, str]], fetch=fetch_account):
-        self.sklad, self.accounts, self.fetch = sklad, accounts, fetch
+        self.sklad, self.env, self.fetch = sklad, accounts, fetch
         self.lock = asyncio.Lock()
+        self.tasks: set = set()
+
+    @property
+    def accounts(self) -> list[tuple[str, str]]:
+        """Those from the server settings and those added inside the program."""
+        taken = {name for name, _ in self.env}
+        rows = self.sklad.db.q("SELECT name, token FROM uzum_accounts ORDER BY added_at, name")
+        return [*self.env, *[(r["name"], r["token"]) for r in rows if r["name"] not in taken]]
+
+    def cabinets(self, user: dict) -> list[dict]:
+        """For the screen: names and shops, never the keys."""
+        need(user, 3)
+        fixed = {name for name, _ in self.env}
+        return [{"name": name, "fixed": name in fixed,
+                 "shops": json.loads(self.sklad.db.setting(f"shops:{name}", "[]"))} for name, _ in self.accounts]
+
+    async def add_account(self, user: dict, name: str, token: str) -> list[str]:
+        """The key is saved only if Uzum accepts it. Returns the names of its shops."""
+        need(user, 3)
+        name, token = clean(name, 40), (token or "").strip()
+        if not name:
+            raise SkladError("Напишите название кабинета")
+        if len(token) < 20 or len(token) > 300 or not (token.isascii() and token.isprintable()) or " " in token:
+            raise SkladError("Это не похоже на ключ API Uzum")
+        for other, existing in self.accounts:
+            if other == name:
+                raise SkladError("Кабинет с таким названием уже есть")
+            if existing == token:
+                raise SkladError(f"Этот ключ уже добавлен: «{other}»")
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+            try:
+                shops = await fetch_shops(session, token)
+            except UzumError as e:
+                raise SkladError(str(e)) from None
+        with self.sklad.db.tx():
+            self.sklad.db.run("INSERT INTO uzum_accounts(name,token,added_at) VALUES(?,?,?)", name, token, now())
+            self.sklad.db.set_setting(f"shops:{name}", json.dumps(shops, ensure_ascii=False))
+            self.sklad.event(user["id"], None, f"Добавлен кабинет Uzum «{name}», магазинов: {len(shops)}")
+        return shops
+
+    def remove_account(self, user: dict, name: str):
+        need(user, 3)
+        db = self.sklad.db
+        with db.tx():
+            if not db.one("SELECT 1 FROM uzum_accounts WHERE name=?", name):
+                raise SkladError("Этот кабинет нельзя убрать здесь: он задан в настройках сервера или уже убран")
+            db.run("DELETE FROM uzum_accounts WHERE name=?", name)
+            db.run("DELETE FROM uzum_skus WHERE account=?", name)
+            db.run("DELETE FROM uzum_returns WHERE account=? AND doc_id IS NULL", name)
+            db.run("DELETE FROM settings WHERE key IN (?,?)", f"shops:{name}", f"returns_from:{name}")
+            db.set_setting("uzum_error", "")
+            self.sklad.event(user["id"], None, f"Убран кабинет Uzum «{name}»")
+
+    def kick(self):
+        """Load soon, without making the person wait."""
+        task = asyncio.create_task(self.run())
+        self.tasks.add(task)  # otherwise the task may be thrown away before it finishes
+        task.add_done_callback(self.tasks.discard)
 
     @property
     def enabled(self) -> bool:
@@ -296,7 +361,10 @@ class UzumSync:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
                 for name, token in self.accounts:
                     try:
-                        result = apply(self.sklad, name, await self.fetch(session, token))
+                        rows = await self.fetch(session, token)
+                        if (name, token) not in self.accounts:  # removed while it was loading
+                            continue
+                        result = apply(self.sklad, name, rows)
                     except UzumError as e:
                         errors.append(f"{name}: {e}")
                         continue
@@ -306,6 +374,11 @@ class UzumSync:
                         continue
                     total = {k: total[k] + result[k] for k in total}
                     loaded += 1
+                    try:
+                        shops = await fetch_shops(session, token)
+                        self.sklad.db.set_setting(f"shops:{name}", json.dumps(shops, ensure_ascii=False))
+                    except Exception:
+                        log.warning("shop names of %s not loaded", name)
                     try:  # separately: a failure here must not spoil the stock numbers
                         known = {r["id"]: r for r in self.sklad.db.q("SELECT * FROM uzum_returns WHERE account=?", name)}
                         apply_returns(self.sklad, name, await fetch_returns(session, token, known))
@@ -320,9 +393,10 @@ class UzumSync:
             return {**total, "errors": errors}
 
     async def forever(self, minutes: int):
-        while self.enabled:
+        while True:  # a cabinet may be added at any moment
             try:
-                await self.run()
+                if self.enabled:
+                    await self.run()
             except asyncio.CancelledError:
                 raise
             except Exception:

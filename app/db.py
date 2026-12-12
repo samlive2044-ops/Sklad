@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS uzum_skus (   -- last numbers reported by Uzum, never
 CREATE TABLE IF NOT EXISTS uzum_returns (  -- return invoices reported by Uzum
     id INTEGER PRIMARY KEY, account TEXT, shop TEXT, number TEXT, type TEXT, status TEXT, created TEXT,
     paid_from TEXT, items TEXT, doc_id INTEGER, hidden INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS uzum_accounts (   -- cabinets added inside the program
+    name TEXT PRIMARY KEY, token TEXT NOT NULL, added_at INTEGER);
 CREATE TABLE IF NOT EXISTS partners (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT, phone TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS payments (
@@ -118,6 +120,21 @@ class DB:
     def set_setting(self, key: str, value) -> None:
         self.run("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                  key, str(value))
+
+    def export(self, folder: str | Path) -> Path:
+        """A copy that may leave the server: without Uzum keys, sign in links and sessions."""
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / f"kopiya-{time.strftime('%Y-%m-%d')}.db"
+        out = sqlite3.connect(dest)
+        self.conn.backup(out)
+        for table in ("uzum_accounts", "tokens", "invites"):
+            out.execute(f"DELETE FROM {table}")
+        out.execute("DELETE FROM settings WHERE key='link_secret' OR key LIKE 'link_salt:%'")
+        out.commit()
+        out.execute("VACUUM")  # removed rows must not stay inside the file
+        out.close()
+        return dest
 
     def backup(self, folder: str | Path, keep: int = 14) -> Path:
         folder = Path(folder)

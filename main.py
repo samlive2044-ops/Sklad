@@ -17,7 +17,7 @@ from aiohttp import web
 from app.core import Sklad
 from app.db import DB
 
-VERSION = "2.0"
+VERSION = "2.1"
 ROOT = Path(__file__).resolve().parent
 log = logging.getLogger("sklad")
 
@@ -30,6 +30,18 @@ def load_env():
             if line and not line.startswith("#") and "=" in line:
                 key, value = line.split("=", 1)
                 os.environ.setdefault(key.strip(), value.strip())
+
+
+def addresses(env, port: int) -> tuple[bool, str, str]:
+    """(running on Railway, host to listen on, address of the site as people open it; empty if there is none yet)."""
+    hosted = any(env.get(k) for k in ("RAILWAY_PROJECT_ID", "RAILWAY_SERVICE_ID", "RAILWAY_ENVIRONMENT",
+                                      "RAILWAY_ENVIRONMENT_NAME", "RAILWAY_PUBLIC_DOMAIN"))
+    url = (env.get("PUBLIC_URL") or env.get("RAILWAY_PUBLIC_DOMAIN") or "").strip().rstrip("/")
+    if url and "://" not in url:
+        url = "https://" + url
+    if not url and not hosted:
+        url = f"http://127.0.0.1:{port}"  # only for trying the program on one computer
+    return hosted, env.get("HOST") or ("0.0.0.0" if hosted else "127.0.0.1"), url
 
 
 def number(name: str, default: str = "") -> int | None:
@@ -50,29 +62,29 @@ async def run():
     owner_id = number("OWNER_ID")
     if token and not owner_id:
         sys.exit("Ошибка настройки: укажите OWNER_ID (ваш Telegram ID, узнать у @userinfobot)")
-    domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
     port = number("PORT", "8090")
-    host = os.getenv("HOST") or ("0.0.0.0" if domain else "127.0.0.1")
-    public_url = (os.getenv("PUBLIC_URL") or (f"https://{domain}" if domain else f"http://127.0.0.1:{port}")).rstrip("/")
-    data_dir = Path(os.getenv("DATA_DIR") or ("/data" if domain else ROOT / "data"))
+    hosted, host, public_url = addresses(os.environ, port)
+    data_dir = Path(os.getenv("DATA_DIR") or ("/data" if hosted else ROOT / "data"))
 
     sklad = Sklad(DB(data_dir / "sklad.db"))
     owner = sklad.ensure_owner(owner_id)
     log.info("VERSION %s, database %s", VERSION, data_dir / "sklad.db")
 
-    from app.bot import background, build_bot
+    from app.bot import background, build_bot, set_menu_button
     from app.uzum import UzumSync, parse_accounts
     from app.web import build_app
 
+    if not public_url:
+        log.warning("У сайта нет адреса: Railway -> Settings -> Networking -> Generate Domain, затем Deploy")
+    uzum = UzumSync(sklad, parse_accounts(os.getenv("UZUM_ACCOUNTS", "")))
     bot = dp = None
     bot_name = ""
     if token:
-        bot, dp = build_bot(sklad, token, public_url, owner_id, data_dir)
+        bot, dp = build_bot(sklad, token, public_url, owner_id, data_dir, uzum, VERSION)
         bot_name = (await bot.get_me()).username
     else:
         log.warning("BOT_TOKEN не задан: работает только сайт, без уведомлений в Telegram")
 
-    uzum = UzumSync(sklad, parse_accounts(os.getenv("UZUM_ACCOUNTS", "")))
     runner = web.AppRunner(build_app(sklad, token, public_url, bot_name, uzum, data_dir), access_log=None)
     await runner.setup()
     await web.TCPSite(runner, host, port).start()
@@ -87,6 +99,7 @@ async def run():
     market = asyncio.create_task(uzum.forever(number("UZUM_SYNC_MINUTES", "30")))
     try:
         if dp:
+            await set_menu_button(bot, public_url)
             await bot.delete_webhook()
             await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
         else:

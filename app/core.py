@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import secrets
 import time
@@ -102,6 +103,33 @@ class Sklad:
                 self.db.run("DELETE FROM tokens WHERE hash=?", r["hash"])
             return self.user(r["user_id"])
 
+    def link_key(self, user_id: int) -> str:
+        """The secret part of a person's permanent address. The same until it is reset."""
+        with self.db.tx():
+            secret = self.db.setting("link_secret")
+            if not secret:
+                secret = secrets.token_hex(32)
+                self.db.set_setting("link_secret", secret)
+        salt = self.db.setting(f"link_salt:{user_id}", "0")
+        sign = hmac.new(secret.encode(), f"{user_id}:{salt}".encode(), hashlib.sha256).hexdigest()[:40]
+        return f"{user_id}.{sign}"
+
+    def check_link(self, key: str) -> dict | None:
+        head = (key or "").split(".", 1)[0]
+        if not (head.isascii() and head.isdigit() and len(head) < 10):
+            return None
+        user = self.db.one("SELECT * FROM users WHERE id=? AND active=1", int(head))
+        if not user or not hmac.compare_digest(self.link_key(user["id"]).encode(), key.encode()):
+            return None
+        return user
+
+    def reset_link(self, user_id: int):
+        """The old address stops working and every browser is signed out."""
+        with self.db.tx():
+            salt = int(self.db.setting(f"link_salt:{user_id}", "0"))
+            self.db.set_setting(f"link_salt:{user_id}", salt + 1)
+            self.db.run("DELETE FROM tokens WHERE user_id=?", user_id)
+
     def invite(self, user: dict, name: str, role: str) -> str:
         need(user, 3)
         name = clean(name, 60)
@@ -147,7 +175,7 @@ class Sklad:
             if active is not None:
                 self.db.run("UPDATE users SET active=? WHERE id=?", int(bool(active)), staff_id)
                 if not active:
-                    self.db.run("DELETE FROM tokens WHERE user_id=?", staff_id)
+                    self.reset_link(staff_id)
             self.event(user["id"], None, f"Изменён доступ: {target['name']}")
 
     # ---------------------------------------------------------------- journal

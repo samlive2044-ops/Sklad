@@ -20,7 +20,7 @@ from .core import (CHANNELS, ROLE_NAMES, STATUS_NAMES, TYPES, Forbidden, Sklad, 
 log = logging.getLogger("web")
 STATIC = Path(__file__).resolve().parent.parent / "webapp"
 COOKIE = "sklad"
-SESSION_TTL = 30 * 86400
+SESSION_TTL = 365 * 86400
 CSP = ("default-src 'self'; script-src 'self' https://telegram.org https://unpkg.com; style-src 'self' 'unsafe-inline'; "
        "img-src 'self' data: blob: https://*.uzum.uz; media-src 'self' blob:; connect-src 'self' https://telegram.org; "
        "frame-ancestors 'self' https://web.telegram.org; base-uri 'none'; form-action 'self'")
@@ -94,7 +94,7 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         return handler
 
     async def manifest(_):
-        return web.json_response({"name": "Склад", "short_name": "Склад", "start_url": "/", "display": "standalone",
+        return web.json_response({"name": "Склад", "short_name": "Склад", "display": "standalone",
                                   "background_color": "#f8fafc", "theme_color": "#1e293b",
                                   "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}]})
 
@@ -130,6 +130,37 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
                             httponly=True, samesite="Lax", secure=secure, path="/")
         return response
 
+    async def permanent(request):
+        """A person's own address: opening it signs in this browser."""
+        user = sklad.check_link(request.match_info["key"])
+        if not user:
+            return simple_page("<h1>Ссылка не действует</h1><p>Напишите боту /site и откройте новую ссылку.</p>")
+        response = web.Response(body=(STATIC / "index.html").read_bytes(), content_type="text/html", charset="utf-8")
+        current = sklad.check_token(request.cookies.get(COOKIE, ""), "session")
+        if not current or current["id"] != user["id"]:
+            response.set_cookie(COOKIE, sklad.make_token(user["id"], "session", SESSION_TTL), max_age=SESSION_TTL,
+                                httponly=True, samesite="Lax", secure=secure, path="/")
+        return response
+
+    async def cabinets(request):
+        if not uzum:
+            raise SkladError("Uzum не подключён")
+        return web.json_response({"cabinets": uzum.cabinets(request["user"])})
+
+    async def cabinet_add(request):
+        if not uzum:
+            raise SkladError("Uzum не подключён")
+        data = await body(request)
+        shops = await uzum.add_account(request["user"], data.get("name", ""), data.get("key", ""))
+        uzum.kick()
+        return web.json_response({"shops": shops})
+
+    async def cabinet_remove(request):
+        if not uzum:
+            raise SkladError("Uzum не подключён")
+        uzum.remove_account(request["user"], (await body(request))["name"])
+        return web.json_response({"ok": True})
+
     async def logout(request):
         sklad.db.run("DELETE FROM tokens WHERE user_id=? AND kind='session'", request["user"]["id"])
         response = web.json_response({"ok": True})
@@ -154,7 +185,7 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
     async def uzum_sync(request):
         need(request["user"], 2)
         if not (uzum and uzum.enabled):
-            raise SkladError("Ключ Uzum не задан в настройках сервера (UZUM_ACCOUNTS)")
+            raise SkladError("Сначала добавьте кабинет Uzum: Ещё → Кабинеты Uzum")
         if uzum.lock.locked():
             raise SkladError("Остатки уже обновляются, подождите минуту")
         return web.json_response(await uzum.run())
@@ -208,7 +239,7 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
     async def fbs(request):
         need(request["user"], 2)
         if not (uzum and uzum.enabled):
-            raise SkladError("Ключ Uzum не задан в настройках сервера (UZUM_ACCOUNTS)")
+            raise SkladError("Сначала добавьте кабинет Uzum: Ещё → Кабинеты Uzum")
         data = await body(request)
         return web.json_response({"amount": await uzum.set_fbs(request["user"], data["sku_id"], data["amount"])})
 
@@ -312,8 +343,10 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
             return simple_page("<h1>Ссылка не действует</h1><p>Нажмите «Скачать» ещё раз.</p>")
         if kind == "backup":
             need(user, 3)
-            copy = sklad.db.backup(Path(data_dir or ".") / "backups")
-            return web.Response(body=copy.read_bytes(), headers={
+            copy = sklad.db.export(Path(data_dir or ".") / "backups")
+            content = copy.read_bytes()
+            copy.unlink()  # the temporary copy made above
+            return web.Response(body=content, headers={
                 "Content-Disposition": f'attachment; filename="{copy.name}"', "Content-Type": "application/octet-stream"})
         content = excel.template() if kind == "template" else excel.export_stock(sklad, user)
         name = "shablon.xlsx" if kind == "template" else f"ostatki-{time.strftime('%Y-%m-%d')}.xlsx"
@@ -343,7 +376,9 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         web.post("/api/uzum/fbs", fbs), web.post("/api/photo", photo_upload),
         web.get("/manifest.webmanifest", manifest), web.get("/icon.svg", icon), web.get("/health", health),
         web.get("/login", login_page), web.post("/login", login), web.get("/download", download),
-        web.post("/api/logout", logout), web.get("/api/me", me), web.get("/api/dashboard", dashboard),
+        web.post("/api/logout", logout), web.get("/api/me", me), web.get("/k/{key}", permanent),
+        web.get("/api/uzum/accounts", cabinets), web.post("/api/uzum/accounts", cabinet_add),
+        web.post("/api/uzum/accounts/delete", cabinet_remove), web.get("/api/dashboard", dashboard),
         web.get("/api/stock", stock), web.get("/api/docs", docs), web.post("/api/docs", doc_create),
         web.post("/api/doc/act", doc_act), web.get("/api/product", product_card),
         web.post("/api/product", product_save), web.post("/api/product/archive", product_archive),
