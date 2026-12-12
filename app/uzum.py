@@ -11,7 +11,7 @@ import logging
 
 import aiohttp
 
-from .core import Sklad, SkladError, as_int, clean, need, now, picture
+from .core import Sklad, SkladError, as_int, clean, day, need, now, picture
 
 BASE = "https://api-seller.uzum.uz/api/seller-openapi"
 log = logging.getLogger("uzum")
@@ -123,6 +123,7 @@ async def fetch_account(session, token: str) -> list[dict]:
                         "cost": int(sku.get("purchasePrice") or 0), "archived": bool(sku.get("archived")),
                         "image": picture(sku.get("previewImage") or product.get("image")),
                         "uz_product": product.get("productId"), "uz_sku": str(sku.get("skuTitle") or ""),
+                        "uz_title": clean(product.get("title"), 120), "variant": clean(sku.get("characteristics"), 80),
                         "listed": int("amount" in stock), "sku_title": str(stock.get("skuTitle") or ""),
                         "product_title": str(stock.get("productTitle") or ""),
                     })
@@ -160,8 +161,8 @@ async def fetch_returns(session, token: str, known: dict) -> list[dict]:
                 status = _status(r.get("status"))
                 row = {"id": r["id"], "shop": clean(shop.get("name"), 80), "status": status,
                        "number": clean(r.get("externalNumber") or r["id"], 40), "type": _status(r.get("type")),
-                       "created": str(r.get("dateCreated") or "")[:10],
-                       "paid_from": str((r.get("paidStorage") or {}).get("startDate") or "")[:10], "items": None}
+                       "created": day(r.get("dateCreated")),
+                       "paid_from": day((r.get("paidStorage") or {}).get("startDate")), "items": None}
                 before = known.get(r["id"])
                 if status != "CANCELED" and (not before or before["status"] != status or before["items"] == "[]") \
                         and not (before and (before["hidden"] or before["doc_id"])):
@@ -247,10 +248,10 @@ def apply_returns(sklad: Sklad, account: str, rows: list[dict]) -> int:
             old = db.one("SELECT * FROM uzum_returns WHERE id=?", r["id"])
             items = json.dumps(r["items"], ensure_ascii=False) if r["items"] is not None else (old or {}).get("items", "[]")
             hidden = old["hidden"] if old else int(first and r["status"] == "COMPLETED")
-            db.run("INSERT OR REPLACE INTO uzum_returns(id,account,shop,number,type,status,created,paid_from,items,doc_id,hidden)"
-                   " VALUES(?,?,?,?,?,?,?,?,?,?,?)", r["id"], account, r["shop"], r["number"], r["type"], r["status"],
-                   r["created"], r["paid_from"], items, (old or {}).get("doc_id"), hidden)
-            if not old and not hidden and r["status"] != "CANCELED":
+            db.run("INSERT OR REPLACE INTO uzum_returns(id,account,shop,number,type,status,created,paid_from,items,doc_id,hidden,work)"
+                   " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", r["id"], account, r["shop"], r["number"], r["type"], r["status"],
+                   r["created"], r["paid_from"], items, (old or {}).get("doc_id"), hidden, (old or {}).get("work", ""))
+            if not old and not hidden and r["status"] not in ("CANCELED", "UTILIZED"):
                 fresh += 1
                 if not first:
                     total = sum(i["qty"] for i in r["items"] or [])
@@ -310,6 +311,8 @@ def apply(sklad: Sklad, account: str, rows: list[dict]) -> dict:
                    "uz_sku=?, sold30=? WHERE sku_id=?", picture(image), row["barcode"], row.get("sku_title", ""),
                    row.get("product_title", ""), row.get("listed", 0), row.get("uz_product"), row.get("uz_sku", ""),
                    (before or {}).get("sold30"), row["sku_id"])
+            db.run("UPDATE uzum_skus SET uz_title=?, variant=? WHERE sku_id=?", row.get("uz_title", ""),
+                   row.get("variant", ""), row["sku_id"])
         for sku_id in old:  # no longer listed in this account
             db.run("DELETE FROM uzum_skus WHERE sku_id=?", sku_id)
         if gone:

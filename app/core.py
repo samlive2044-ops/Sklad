@@ -81,6 +81,23 @@ def need(user: dict, rank: int):
         raise Forbidden("Недостаточно прав")
 
 
+def day(value) -> str:
+    """Uzum gives dates as seconds or milliseconds; the screen needs 2026-12-12."""
+    text = str(value or "").strip()
+    if text.isdigit() and len(text) >= 9:
+        stamp = int(text)
+        return datetime.fromtimestamp(stamp / 1000 if stamp > 10**11 else stamp, TZ).strftime("%Y-%m-%d")
+    return text[:10]
+
+
+def as_id(value, name: str) -> int:
+    """A number given by Uzum: much bigger than any quantity."""
+    text = str(value if value is not None else "").strip()
+    if not (text.isascii() and text.isdigit() and 0 < int(text) < 2**62):
+        raise SkladError(f"{name}: неверный номер")
+    return int(text)
+
+
 class Sklad:
     def __init__(self, db: DB):
         self.db = db
@@ -349,6 +366,10 @@ class Sklad:
             "SELECT product_id, SUM(fbo) fbo, SUM(fbs) fbs, MAX(fbs_on) fbs_on, MAX(dbs_on) dbs_on, SUM(sold30) sold "
             "FROM uzum_skus GROUP BY product_id")}
 
+        cards: dict[int, dict] = {}
+        for r in self.db.q("SELECT product_id, shop_id, uz_product, uz_title, variant FROM uzum_skus ORDER BY sku_id"):
+            cards.setdefault(r["product_id"], r)
+
         rows = []
         for p in self.db.q("SELECT * FROM products WHERE archived=0 ORDER BY name"):
             pid = p["id"]
@@ -365,6 +386,9 @@ class Sklad:
                 "id": pid, "name": p["name"], "article": p["article"], "barcode": p["barcode"],
                 "image": f"/photo/{p['photo']}" if p["photo"] else picture(images.get(pid)),
                 "shops": shops.get(pid, []), "sold": max(sold, 0), "sales_known": sales_known,
+                "group": (f"u{cards[pid]['shop_id']}-{cards[pid]['uz_product']}"
+                          if cards.get(pid, {}).get("uz_product") else f"p{pid}"),
+                "card": cards.get(pid, {}).get("uz_title") or "", "variant": cards.get(pid, {}).get("variant") or "",
                 "category": p["category"], "min_qty": p["min_qty"], "cell": ", ".join(cells.get(pid, [])),
                 "good": have, "reserve": res, "available": have - res, "inbound": coming,
                 "outbound": leaving.get(pid, 0), "defect": bad.get(pid, 0),
@@ -531,6 +555,9 @@ class Sklad:
             self.event(user["id"], doc_id, f"{self.title(d)}: создано")
             if kind == "supply" and data.get("arrived"):  # the goods are already here: take them in at once
                 return self.act(user, doc_id, "receive", {})
+            if kind == "count" and data.get("apply"):  # the owner corrects the number right away
+                need(user, 3)
+                return self.act(user, doc_id, "approve", {})
             who = user["name"]
             if kind == "supply":
                 head = "🚚 Товар в пути" if status == "transit" else "📝 План поставки"
@@ -564,7 +591,27 @@ class Sklad:
     def actions(self, user: dict, d: dict) -> list[str]:
         return [a for a, rank in self.ALLOWED.get((d["type"], d["status"]), {}).items() if RANK[user["role"]] >= rank]
 
+    def undo(self, user: dict, doc_id) -> dict:
+        """Take back a finished operation: stock returns to what it was without it."""
+        need(user, 3)
+        with self.db.tx():
+            d = self.doc(doc_id)
+            if d["status"] not in ("done", "received") or d["type"] not in ("supply", "return", "writeoff", "count", "transfer"):
+                raise SkladError(f"{self.title(d)}: эту операцию нельзя отменить")
+            moves = self.db.q("SELECT product_id, warehouse_id, bucket, SUM(qty) n FROM moves WHERE doc_id=? "
+                              "GROUP BY product_id, warehouse_id, bucket ORDER BY SUM(qty)", d["id"])
+            for m in moves:  # raises if the goods have already left the warehouse
+                self._move(d["id"], m["product_id"], m["warehouse_id"], -m["n"], user, m["bucket"])
+            self.db.run("UPDATE uzum_returns SET doc_id=NULL, work='' WHERE doc_id=?", d["id"])
+            self.db.run("UPDATE docs SET status='canceled', client_key=NULL, updated_at=?, updated_by=? WHERE id=?",
+                        now(), user["id"], d["id"])
+            self.event(user["id"], d["id"], f"{self.title(d)}: отменено")
+            self.notify(f"✖️ {self.title(d)} отменена ({user['name']}), остатки возвращены")
+            return self.doc(d["id"])
+
     def act(self, user: dict, doc_id: int, action: str, data: dict) -> dict:
+        if action == "undo":
+            return self.undo(user, doc_id)
         with self.db.tx():
             d = self.doc(doc_id)
             allowed = self.ALLOWED.get((d["type"], d["status"]), {})
@@ -667,13 +714,11 @@ class Sklad:
                 self.notify(f"{head}: {p['name']}\nОсталось {new} шт (минимум {p['min_qty']})")
 
     # ---------------------------------------------------------------- returns announced by Uzum
-    def waiting_returns(self, user: dict) -> list[dict]:
-        need(user, 1)
+    def _returns(self, where: str) -> list[dict]:
         links = {r["sku_id"]: r for r in self.db.q(
             "SELECT u.sku_id, p.id product_id, p.name FROM uzum_skus u JOIN products p ON p.id=u.product_id")}
         out = []
-        for r in self.db.q("SELECT * FROM uzum_returns WHERE hidden=0 AND doc_id IS NULL AND status<>'CANCELED' "
-                           "ORDER BY created DESC, id DESC"):
+        for r in self.db.q(f"SELECT * FROM uzum_returns WHERE {where} ORDER BY id DESC LIMIT 200"):
             merged: dict = {}
             for item in json.loads(r.pop("items") or "[]"):
                 link = links.get(item["sku_id"])
@@ -682,14 +727,44 @@ class Sklad:
                                                "name": link["name"] if link else item["title"], "qty": 0})
                 line["qty"] += item["qty"]
             r["lines"] = list(merged.values())
+            r["created"], r["paid_from"] = day(r["created"]), day(r["paid_from"])
             out.append(r)
         return out
+
+    def waiting_returns(self, user: dict) -> list[dict]:
+        need(user, 1)
+        return self._returns("hidden=0 AND doc_id IS NULL AND status NOT IN ('CANCELED','UTILIZED')")
+
+    def skipped_returns(self, user: dict) -> list[dict]:
+        need(user, 1)
+        return self._returns("hidden=1 AND doc_id IS NULL AND status NOT IN ('CANCELED','UTILIZED')")
+
+    def utilized_returns(self, user: dict) -> list[dict]:
+        need(user, 1)
+        return self._returns("doc_id IS NULL AND status='UTILIZED'")
+
+    def return_state(self, user: dict, return_id, state: str):
+        """new: waits; processing: being sorted now; skip: will not be taken in."""
+        need(user, 2 if state == "skip" else 1)
+        if state not in ("new", "processing", "skip"):
+            raise SkladError("Неизвестное состояние возврата")
+        with self.db.tx():
+            rid = as_id(return_id, "Номер возврата")
+            r = self.db.one("SELECT number, hidden FROM uzum_returns WHERE id=? AND doc_id IS NULL", rid)
+            if not r:
+                raise SkladError("Этот возврат уже принят. Обновите список.")
+            if r["hidden"] and state != "skip":
+                need(user, 2)
+            self.db.run("UPDATE uzum_returns SET hidden=?, work=? WHERE id=?", int(state == "skip"),
+                        "processing" if state == "processing" else "", rid)
+            words = {"new": "снова ждёт приёмки", "processing": "в обработке", "skip": "не принимаем"}
+            self.event(user["id"], None, f"Возврат Uzum №{r['number']}: {words[state]}")
 
     def accept_return(self, user: dict, return_id, warehouse_id, lines: list) -> dict:
         """The employee counted what really arrived; it goes to stock as an ordinary return."""
         need(user, 1)
         with self.db.tx():
-            rid = as_int(return_id, "Номер возврата", 1)
+            rid = as_id(return_id, "Номер возврата")
             r = next((x for x in self.waiting_returns(user) if x["id"] == rid), None)
             if not r:
                 raise SkladError("Этот возврат уже принят или скрыт. Обновите список.")
@@ -708,7 +783,7 @@ class Sklad:
     def hide_return(self, user: dict, return_id):
         need(user, 2)
         with self.db.tx():
-            rid = as_int(return_id, "Номер возврата", 1)
+            rid = as_id(return_id, "Номер возврата")
             r = self.db.one("SELECT number FROM uzum_returns WHERE id=? AND doc_id IS NULL AND hidden=0", rid)
             if not r:
                 raise SkladError("Этот возврат уже принят или скрыт. Обновите список.")
@@ -717,8 +792,14 @@ class Sklad:
 
     def returns_done(self, user: dict, limit: int = 200) -> list[dict]:
         need(user, 1)
-        ids = self.db.q("SELECT id FROM docs WHERE type='return' ORDER BY id DESC LIMIT ?", limit)
-        return [self.doc(r["id"]) for r in ids]
+        ids = self.db.q("SELECT id FROM docs WHERE type='return' AND status<>'canceled' ORDER BY id DESC LIMIT ?", limit)
+        out = []
+        for r in ids:
+            d = self.doc(r["id"])
+            source = self.db.one("SELECT account, shop FROM uzum_returns WHERE doc_id=?", d["id"]) or {}
+            d["account"], d["shop"] = source.get("account", ""), source.get("shop", "")
+            out.append(d)
+        return out
 
     # ---------------------------------------------------------------- reports
     def dashboard(self, user: dict) -> dict:

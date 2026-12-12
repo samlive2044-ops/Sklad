@@ -5,7 +5,8 @@ const initData = tg ? tg.initData : "";
 if (initData) { tg.ready(); tg.expand(); }
 
 const $ = (s) => document.querySelector(s);
-const state = { me: null, page: "stock", rows: [], docs: [], returns: { waiting: [], done: [] }, since: "", dash: {}, warehouse: "", q: "", status: "all", category: "", sort: "name", dir: 1,
+const state = { me: null, page: "stock", rows: [], docs: [], returns: { waiting: [], done: [], skipped: [], utilized: [] },
+  rtab: "new", ip: "", rshop: "", since: "", dash: {}, warehouse: "", q: "", status: "all", category: "", sort: "name", dir: 1,
   shop: "", view: localStorage.getItem("sklad-view") || "cards", limit: 60 };
 
 function h(tag, attrs, ...children) {
@@ -104,34 +105,51 @@ function submit(text, work, cls = "btn primary") {
   return h("div", null, error, h("div", { class: "foot" }, button));
 }
 
-// ---------------------------------------------------------------- barcode camera
+// ---------------------------------------------------------------- barcode: live camera or a photo of it
 let scanner = null;
 function loadScanner() {
   if (window.Html5Qrcode) return Promise.resolve();
   return new Promise((ok, fail) => {
     const s = h("script", { src: "https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" });
-    s.onload = ok; s.onerror = () => fail(new Error("Не удалось загрузить сканер"));
+    s.onload = ok; s.onerror = () => fail(new Error("Не удалось загрузить сканер. Проверьте интернет."));
     document.head.append(s);
   });
 }
-function stopScan() {
+function stopLive() {
   const active = scanner; scanner = null;
   if (active) active.stop().then(() => active.clear()).catch(() => {});
-  const box = $("#reader");
-  if (box) box.remove();
+}
+function stopScan() {
+  stopLive();
+  document.querySelectorAll(".scanbox").forEach((el) => el.remove());
 }
 async function scan(host, onCode) {
   stopScan();
+  const found = (code) => { stopScan(); onCode(code.trim()); };
+  const live = h("div", { id: "reader" }), still = h("div", { id: "reader-file", hidden: true });
+  const file = h("input", { type: "file", accept: "image/*", capture: "environment", hidden: true, onchange: async () => {
+    if (!file.files[0]) return;
+    stopLive(); live.replaceChildren();
+    try {
+      await loadScanner();
+      found(await new window.Html5Qrcode("reader-file").scanFile(file.files[0], false));
+    } catch { toast("Штрихкод на фото не распознан. Снимите ближе и ровнее."); }
+    file.value = "";
+  } });
+  host.prepend(h("div", { class: "card scanbox" },
+    h("b", null, "Поиск по штрихкоду"),
+    h("p", { class: "sub" }, "Штрихкод это чёрные полоски с цифрами на этикетке товара. Наведите на них камеру телефона, или нажмите «Сфотографировать»."),
+    live, still,
+    h("div", { class: "actions" }, h("button", { class: "btn primary", type: "button", onclick: () => file.click() }, "📷 Сфотографировать штрихкод"),
+      h("button", { class: "btn", type: "button", onclick: stopScan }, "Закрыть камеру")),
+    file));
   try {
     await loadScanner();
-    const box = h("div", { id: "reader" });
-    host.prepend(box);
     scanner = new window.Html5Qrcode("reader");
-    await scanner.start({ facingMode: "environment" }, { fps: 10, qrbox: { width: 250, height: 140 } },
-      (code) => { stopScan(); onCode(code.trim()); }, () => {});
+    await scanner.start({ facingMode: "environment" }, { fps: 10, qrbox: { width: 250, height: 140 } }, found, () => {});
   } catch {
-    stopScan();
-    toast("Камера не открылась. Введите штрихкод вручную.");
+    scanner = null;
+    live.replaceChildren(h("p", { class: "sub" }, "Камера сама не включилась. Нажмите «Сфотографировать штрихкод»."));
   }
 }
 
@@ -198,22 +216,82 @@ function stockTable() {
   })));
   return h("div", { class: "table" }, h("table", null, h("thead", null, h("tr", null, head)), h("tbody", null, body)));
 }
+function commonName(names) {
+  if (names.length === 1) return names[0];
+  const parts = names.map((n) => n.split("-"));
+  let i = 0;
+  while (i < parts[0].length - 1 && parts.every((p) => p[i] === parts[0][i])) i++;
+  return i ? parts[0].slice(0, i).join("-") : names[0];
+}
+function grouped(rows) {
+  const map = new Map();
+  for (const r of rows) (map.get(r.group) || map.set(r.group, []).get(r.group)).push(r);
+  return [...map.entries()].map(([id, items]) => {
+    const sum = (k) => items.reduce((s, r) => s + (r[k] || 0), 0);
+    return { id, items, name: items.find((r) => r.card)?.card || commonName(items.map((r) => r.name)),
+      image: items.find((r) => r.image)?.image, good: sum("good"), fbo: sum("fbo"), fbs: sum("fbs"), sold: sum("sold"),
+      inbound: sum("inbound"), uzum: items.some((r) => r.on_uzum) };
+  });
+}
+function skuName(r, group) {
+  if (r.variant) return r.variant;
+  const prefix = commonName(group.items.map((x) => x.name)) + "-";
+  return group.items.length > 1 && r.name.startsWith(prefix) ? r.name.slice(prefix.length) : r.name;
+}
+const chip = (text, cls = "") => h("span", { class: "tag " + cls }, text);
+function groupCard(g, onclick, extra) {
+  return h("button", { type: "button", class: "item", onclick },
+    thumb(g.image, g.name), h("b", null, g.name),
+    g.items.length > 1 ? h("span", { class: "sub" }, `SKU внутри: ${g.items.length}`) : null,
+    h("div", { class: "chips" }, chip("Мой склад " + num(g.good), g.good > 0 ? "green" : ""),
+      g.uzum ? chip("Uzum " + num(g.fbo), g.fbo > 0 ? "blue" : "") : null,
+      g.fbs > 0 ? chip("FBS " + num(g.fbs)) : null,
+      g.inbound > 0 ? chip("в пути " + num(g.inbound), "amber") : null,
+      g.good <= 0 && g.fbo <= 0 && g.fbs <= 0 ? chip("нет нигде", "red") : null),
+    g.sold > 0 ? h("span", { class: "sub" }, `продано за 30 дней: ${num(g.sold)}`) : null, extra || null);
+}
 function stockCards() {
   const rows = filtered();
   if (!state.rows.length || !rows.length) return stockTable(); // the same empty messages
-  const chip = (text, cls = "") => h("span", { class: "tag " + cls }, text);
-  return h("div", null, h("div", { class: "cards" }, rows.slice(0, state.limit).map((r) =>
-    h("button", { type: "button", class: "item", onclick: () => productDialog(r.id) },
-      thumb(r.image, r.name), h("b", null, r.name),
-      h("div", { class: "chips" }, chip("Мой склад " + num(r.good), r.good > 0 ? "green" : ""),
-        r.on_uzum ? chip("Uzum " + num(r.fbo), r.fbo > 0 ? "blue" : "") : null,
-        r.fbs > 0 ? chip("FBS " + num(r.fbs)) : null,
-        r.inbound > 0 ? chip("в пути " + num(r.inbound), "amber") : null,
-        r.fbo <= 0 && r.fbs <= 0 && r.good <= 0 ? chip("нет нигде", "red") : null,
-        r.low ? chip("мало", "amber") : null),
-      r.sold > 0 ? h("span", { class: "sub" }, `продано за 30 дней: ${num(r.sold)}` + (r.days === null ? "" : ` · хватит на ${num(r.days)} дн.`)) : null))),
-    rows.length > state.limit ? h("p", null, h("button", { class: "btn", type: "button",
-      onclick: () => { state.limit += 60; drawTable(); } }, `Показать ещё (${rows.length - state.limit})`)) : null);
+  const by = ["fbo", "sold", "good"].includes(state.sort) ? state.sort : "name";
+  const groups = grouped(rows).sort((a, b) => by === "name" ? a.name.localeCompare(b.name, "ru") : b[by] - a[by]);
+  return h("div", null, h("div", { class: "cards" }, groups.slice(0, state.limit).map((g) => groupCard(g, () => cardDialog(g.id)))),
+    groups.length > state.limit ? h("p", null, h("button", { class: "btn", type: "button",
+      onclick: () => { state.limit += 60; drawTable(); } }, `Показать ещё (${groups.length - state.limit})`)) : null);
+}
+// All SKUs of one card on one screen; the owner can correct the numbers of our own warehouse here.
+async function cardDialog(id) {
+  const group = grouped(state.rows.filter((r) => r.group === id))[0];
+  if (!group) return closeDialog();
+  const edit = atLeast("owner");
+  const warehouses = state.me.warehouses.map((w) => [String(w.id), w.name]);
+  const body = h("div");
+  const wh = select(warehouses, state.warehouse || warehouses[0][0], () => draw());
+  let inputs = [];
+  async function draw() {
+    let here;
+    try { here = new Map((await api("/api/stock?warehouse=" + wh.value)).rows.map((r) => [r.id, r.good])); }
+    catch (e) { return toast(e.message); }
+    inputs = group.items.map((r) => ({ row: r, was: here.get(r.id) || 0,
+      input: h("input", { type: "number", min: "0", inputmode: "numeric", value: here.get(r.id) || 0, "aria-label": "Мой склад: " + r.name }) }));
+    body.replaceChildren(h("div", { class: "sku head-row" }, h("span"), h("span", null, "SKU"), h("span", null, "Мой склад"),
+      h("span", null, "Uzum"), h("span", null, "FBS"), h("span", null, "30 дн.")),
+    ...inputs.map((i) => h("div", { class: "sku" }, thumb(i.row.image, i.row.name, "thumb"),
+      h("button", { class: "btn link", type: "button", onclick: () => productDialog(i.row.id) }, skuName(i.row, group)),
+      edit ? i.input : h("span", null, num(i.was)), h("span", null, num(i.row.fbo)), h("span", null, num(i.row.fbs)), h("span", null, num(i.row.sold)))));
+  }
+  openDialog(group.name,
+    h("p", { class: "sub" }, `SKU: ${group.items.length}. Нажмите на название SKU, чтобы открыть его подробно.` +
+      (edit ? " Чтобы исправить или убрать количество на вашем складе, впишите новое число (0 убирает всё) и сохраните." : "")),
+    warehouses.length > 1 ? field("Склад", wh) : null, body,
+    edit ? submit("Сохранить мои остатки", async () => {
+      const changed = inputs.filter((i) => i.input.value !== "" && Number(i.input.value) !== i.was);
+      if (!changed.length) throw new Error("Вы ничего не изменили");
+      await api("/api/docs", { type: "count", apply: true, client_key: uid(), warehouse_id: wh.value,
+        comment: "Исправлено в карточке", lines: changed.map((i) => ({ product_id: i.row.id, qty: i.input.value })) });
+      closeDialog(); toast("Остатки изменены"); refresh();
+    }) : null);
+  await draw();
 }
 function drawTable() { const box = $("#list"); if (box) box.replaceChildren(state.view === "cards" ? stockCards() : stockTable()); }
 
@@ -258,7 +336,7 @@ function stockPage() {
       atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: () => productForm() }, "Новый товар вручную") : null,
       h("button", { class: "btn primary", type: "button", onclick: () => newDoc() }, "Приход / расход"))),
     h("div", { class: "kpis" },
-      kpi("Товаров", d.products, "all"), kpi("На моих складах", d.good, "all"), kpi("В пути к нам", d.inbound, "inbound"),
+      kpi("SKU", d.products, "all"), kpi("На моих складах", d.good, "all"), kpi("В пути к нам", d.inbound, "inbound"),
       kpi("Заканчиваются", d.low, "low", true), kpi("Открытые задания", d.tasks, "tasks"),
       state.uzum?.enabled ? kpi("На Uzum FBO", d.fbo, "fbo") : null,
       state.uzum?.enabled ? kpi("FBS больше склада", d.oversold, "oversold", true) : null,
@@ -364,7 +442,7 @@ function newDoc(choice) {
   const comment = h("textarea");
   const list = h("div");
   const grid = h("div", { class: "cards chooser" });
-  const shop = select([["", "Все магазины"], ...shopNames().map((s) => [s, s])], state.shop, () => { shown = 30; drawGrid(); });
+  const shop = select([["", "Все магазины"], ...shopNames().map((s) => [s, s])], state.shop, () => { shown = 30; opened = null; drawGrid(); });
   const search = h("input", { type: "search", placeholder: "Название, артикул, штрихкод", "aria-label": "Найти товар" });
   const host = h("div");
   const taking = ["ship", "transfer", "writeoff"].includes(kind); // only what we have can be taken
@@ -375,19 +453,44 @@ function newDoc(choice) {
     else lines.set(r.id, { row: r, qty: kind === "count" ? "" : 1, defect: "" });
     drawLines(); drawGrid();
   }
+  let opened = null; // the card whose SKUs are shown
   function drawGrid() {
     const q = search.value.trim().toLowerCase();
     const found = state.rows.filter((r) => (!shop.value || (r.shops || []).includes(shop.value)) &&
       (!q || r.name.toLowerCase().includes(q) || r.article.toLowerCase().includes(q) || r.barcode.includes(q)));
-    if (taking) found.sort((a, b) => (b.available > 0) - (a.available > 0));
-    grid.replaceChildren(...found.slice(0, shown).map((r) => h("button", { type: "button", class: "item", onclick: () => add(r) },
-      thumb(r.image, r.name), h("b", null, r.name),
-      h("span", { class: "sub" }, `у меня ${num(r.available)}` + (r.on_uzum ? ` · Uzum ${num(r.fbo)}` : "")),
-      lines.has(r.id) ? h("span", { class: "badge" }, "✓ " + (lines.get(r.id).qty || "")) : null)),
-      ...(found.length > shown ? [h("button", { type: "button", class: "btn", onclick: () => { shown += 30; drawGrid(); } }, "Показать ещё")] : []),
-      ...(found.length ? [] : [h("p", { class: "sub" }, "Ничего не найдено.")]));
+    const groups = grouped(found);
+    if (taking) groups.sort((a, b) => b.items.some((r) => r.available > 0) - a.items.some((r) => r.available > 0));
+    const current = opened && grouped(state.rows.filter((r) => r.group === opened))[0];
+    grid.classList.toggle("cards", !current);
+    if (current) {
+      grid.replaceChildren(h("button", { type: "button", class: "btn", onclick: () => { opened = null; drawGrid(); } }, "← Все товары"),
+        h("p", null, h("b", null, current.name), h("span", { class: "sub" }, "Впишите количество у нужных SKU")),
+        ...current.items.map((r) => {
+          const input = h("input", { type: "number", min: "0", inputmode: "numeric", value: lines.get(r.id)?.qty ?? "", placeholder: "0",
+            "aria-label": "Количество: " + r.name, oninput: (e) => {
+              if (e.target.value === "") lines.delete(r.id);
+              else if (lines.has(r.id)) lines.get(r.id).qty = e.target.value;
+              else lines.set(r.id, { row: r, qty: e.target.value, defect: "" });
+              drawLines();
+            } });
+          return h("div", { class: "sku pick-row" }, thumb(r.image, r.name, "thumb"),
+            h("div", null, skuName(r, current), h("span", { class: "sub" }, `у меня ${num(r.available)}` + (r.on_uzum ? ` · Uzum ${num(r.fbo)}` : ""))), input);
+        }));
+      return;
+    }
+    const chosen = (g) => g.items.reduce((s, r) => s + (lines.has(r.id) ? Number(lines.get(r.id).qty || 0) : 0), 0);
+    grid.replaceChildren(...groups.slice(0, shown).map((g) => {
+      const picked = g.items.some((r) => lines.has(r.id));
+      return groupCard(g, () => {
+        const all = state.rows.filter((r) => r.group === g.id);
+        if (all.length === 1) return add(all[0]);
+        opened = g.id; drawGrid();
+      }, picked ? h("span", { class: "badge" }, "✓ " + (chosen(g) || "")) : null);
+    }),
+      ...(groups.length > shown ? [h("button", { type: "button", class: "btn", onclick: () => { shown += 30; drawGrid(); } }, "Показать ещё")] : []),
+      ...(groups.length ? [] : [h("p", { class: "sub" }, "Ничего не найдено.")]));
   }
-  search.addEventListener("input", () => { shown = 30; drawGrid(); });
+  search.addEventListener("input", () => { shown = 30; opened = null; drawGrid(); });
   search.addEventListener("keydown", (e) => {   // a USB barcode reader types the code and presses Enter
     if (e.key !== "Enter") return;
     e.preventDefault();
@@ -398,7 +501,7 @@ function newDoc(choice) {
   function drawLines() {
     list.replaceChildren(...(lines.size ? [...lines.values()].map((l) => {
       const qty = h("input", { type: "number", min: "0", inputmode: "numeric", value: l.qty, "aria-label": "Количество: " + l.row.name,
-        placeholder: kind === "count" ? "факт" : "шт", oninput: (e) => { l.qty = e.target.value; drawGrid(); } });
+        placeholder: kind === "count" ? "факт" : "шт", oninput: (e) => { l.qty = e.target.value; }, onchange: () => drawGrid() });
       const remove = h("button", { class: "btn danger", type: "button", "aria-label": "Убрать " + l.row.name,
         onclick: () => { lines.delete(l.row.id); drawLines(); drawGrid(); } }, "✕");
       const defect = kind !== "return" ? null : h("input", { type: "number", min: "0", inputmode: "numeric", value: l.defect,
@@ -456,6 +559,12 @@ function docCard(d) {
     h("div", { class: "actions" }, d.actions.map((a) => h("button", { type: "button",
       class: "btn " + (a === "cancel" ? "danger" : "primary"), onclick: (e) => act(d, a, e.target) },
       a === "cancel" ? "Отменить" : ACTIONS[a][d.type])),
+      state.page === "history" && atLeast("owner") && ["done", "received"].includes(d.status) && d.type !== "ship"
+        ? h("button", { class: "btn danger", type: "button", onclick: async () => {
+          if (!confirm(`Отменить ${state.me.types[d.type]} №${d.id}? Остатки вернутся, как были до неё.`)) return;
+          try { await api("/api/doc/act", { id: d.id, action: "undo" }); toast("Операция отменена"); } catch (e) { toast(e.message); }
+          refresh();
+        } }, "Отменить операцию") : null,
       atLeast("owner") && PRICED.includes(d.type) && d.status !== "canceled"
         ? h("button", { class: "btn", type: "button", onclick: () => priceForm(d) }, "Цены") : null));
 }
@@ -485,14 +594,14 @@ function receiveForm(d) {
     }));
 }
 
-function docsPage(title, items, emptyText) {
+function docsPage(title, items, emptyText, canAdd) {
   return [h("div", { class: "head" }, h("h1", null, title),
-    h("button", { class: "btn primary", type: "button", onclick: () => newDoc() }, "Приход / расход")),
+    canAdd ? h("button", { class: "btn primary", type: "button", onclick: () => newDoc() }, "Приход / расход") : null),
     items.length ? items.map(docCard) : h("div", { class: "card empty" }, emptyText)];
 }
 
 // ---------------------------------------------------------------- returns
-const RETURN_STATUS = { PENDING: "Ждёт получения", COMPLETED: "Выдан Uzum" };
+const RETURN_STATUS = { PENDING: "Ждёт получения", COMPLETED: "Выдан Uzum", UTILIZED: "Утилизирован Uzum" };
 const RETURN_TYPE = { DEFECTED: "брак", RETURN: "возврат", FBS: "FBS" };
 
 function acceptForm(r) {
@@ -512,40 +621,55 @@ function acceptForm(r) {
     }));
 }
 
-function returnCard(r) {
+async function setReturn(r, next, question) {
+  if (question && !confirm(question)) return;
+  try { await api("/api/returns/state", { id: r.id, state: next }); } catch (e) { toast(e.message); }
+  refresh();
+}
+function returnCard(r, tab) {
+  const open = tab === "new" || tab === "processing";
   return h("div", { class: "card" },
     h("div", { class: "head" }, h("b", null, "Возврат №" + r.number),
       h("span", { class: "tag " + (r.status === "COMPLETED" ? "blue" : "amber") }, RETURN_STATUS[r.status] || r.status)),
-    h("span", { class: "sub" }, [r.shop, RETURN_TYPE[r.type], r.created && "создан " + r.created].filter(Boolean).join(" · ")),
-    r.paid_from ? h("div", null, h("span", { class: "tag red" }, "платное хранение с " + r.paid_from)) : null,
+    h("span", { class: "sub" }, [r.account && "ИП: " + r.account, r.shop && "магазин: " + r.shop, RETURN_TYPE[r.type], r.created && "создан " + r.created].filter(Boolean).join(" · ")),
+    r.paid_from && open ? h("div", null, h("span", { class: "tag red" }, "платное хранение с " + r.paid_from)) : null,
     h("ul", null, r.lines.length ? r.lines.map((l) => h("li", null, `${l.name} — ${num(l.qty)} шт`)) : h("li", null, "состав пока не получен")),
     h("div", { class: "actions" },
-      r.lines.length ? h("button", { class: "btn primary", type: "button", onclick: () => acceptForm(r) }, "Принять на склад") : null,
-      atLeast("senior") ? h("button", { class: "btn danger", type: "button", onclick: async () => {
-        if (!confirm("Убрать возврат №" + r.number + " без приёмки? Остатки не изменятся.")) return;
-        try { await api("/api/returns/hide", { id: r.id }); } catch (e) { toast(e.message); }
-        refresh();
-      } }, "Не принимать") : null));
+      open && r.lines.length ? h("button", { class: "btn primary", type: "button", onclick: () => acceptForm(r) }, "Принять на склад") : null,
+      tab === "new" ? h("button", { class: "btn", type: "button", onclick: () => setReturn(r, "processing") }, "В обработку") : null,
+      tab === "processing" ? h("button", { class: "btn", type: "button", onclick: () => setReturn(r, "new") }, "Вернуть в новые") : null,
+      open && atLeast("senior") ? h("button", { class: "btn danger", type: "button",
+        onclick: () => setReturn(r, "skip", "Не принимать возврат №" + r.number + "? Остатки не изменятся.") }, "Не принимать") : null,
+      tab === "skip" && atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: () => setReturn(r, "new") }, "Вернуть в новые") : null));
 }
 
 function returnsPage() {
-  const list = h("div");
-  const draw = () => {
-    const from = state.since ? new Date(state.since + "T00:00:00").getTime() / 1000 : 0;
-    const items = state.returns.done.filter((d) => d.created_at >= from);
-    list.replaceChildren(...(items.length ? items.map(docCard) : [h("div", { class: "card empty" }, "Принятых возвратов нет.")]));
-  };
-  const since = h("input", { type: "date", value: state.since, onchange: (e) => { state.since = e.target.value; draw(); } });
-  draw();
+  const R = state.returns;
+  const tabs = [["new", "Новые", R.waiting.filter((r) => r.work !== "processing")],
+    ["processing", "В обработке", R.waiting.filter((r) => r.work === "processing")],
+    ["done", "Принятые", R.done], ["skip", "Не принимаем", R.skipped || []], ["utilized", "Утилизированы Uzum", R.utilized || []]];
+  const all = tabs.flatMap((t) => t[2]);
+  const names = (rows, key) => [...new Set(rows.map((r) => r[key]).filter(Boolean))].sort();
+  const match = (r) => (!state.ip || r.account === state.ip) && (!state.rshop || r.shop === state.rshop);
+  const current = tabs.find((t) => t[0] === state.rtab) || tabs[0];
+  const items = current[2].filter(match);
+  const ip = select([["", "Все ИП"], ...names(all, "account").map((n) => [n, n])], state.ip,
+    (e) => { state.ip = e.target.value; state.rshop = ""; render(); });
+  const shop = select([["", "Все магазины"], ...names(all.filter((r) => !state.ip || r.account === state.ip), "shop").map((n) => [n, n])],
+    state.rshop, (e) => { state.rshop = e.target.value; render(); });
+  const about = { new: "Uzum вернул эти товары, они ещё не разобраны.", processing: "Их сейчас разбирают. После подсчёта нажмите «Принять на склад».",
+    done: "Уже приняты: товар добавлен в «Мой склад».", skip: "Эти возвраты решили не принимать. Остатки по ним не менялись.",
+    utilized: "Uzum уничтожил эти товары, принять их нельзя. Список только для сведения." };
   return [
     h("div", { class: "head" }, h("h1", null, "Возвраты"),
-      h("button", { class: "btn primary", type: "button", onclick: () => newDoc("return") }, "Новый возврат вручную")),
+      h("button", { class: "btn", type: "button", onclick: () => newDoc("return") }, "Возврат не из Uzum")),
     uzumLine(),
-    h("h2", null, `Из Uzum, ждут приёмки (${state.returns.waiting.length})`),
-    state.returns.waiting.length ? state.returns.waiting.map(returnCard)
-      : h("div", { class: "card empty" }, state.uzum?.enabled ? "Новых возвратов из Uzum нет." : "Возвраты из Uzum появятся, когда добавите кабинет: Ещё → Кабинеты Uzum."),
-    h("h2", null, "Принятые на склад"),
-    field("Показать с даты", since), list,
+    h("div", { class: "filters" }, ip, shop),
+    h("div", { class: "actions view" }, tabs.map(([id, label, list]) => h("button", { type: "button", class: "btn" + (id === current[0] ? " primary" : ""),
+      onclick: () => { state.rtab = id; render(); } }, `${label} (${list.filter(match).length})`))),
+    h("p", { class: "sub" }, about[current[0]]),
+    items.length ? items.map((r) => current[0] === "done" ? docCard(r) : returnCard(r, current[0]))
+      : h("div", { class: "card empty" }, state.uzum?.enabled ? "Здесь пусто." : "Возвраты из Uzum появятся, когда добавите кабинет: Ещё → Кабинеты Uzum."),
   ];
 }
 
@@ -649,11 +773,11 @@ async function render() {
   let content;
   try {
     if (state.page === "stock") content = stockPage();
-    else if (state.page === "tasks") content = docsPage("Задания", state.docs.filter((d) => ["planned", "transit", "sent", "pending"].includes(d.status)), "Открытых заданий нет.");
+    else if (state.page === "tasks") content = docsPage("Задания", state.docs.filter((d) => ["planned", "transit", "sent", "pending"].includes(d.status)), "Открытых заданий нет.", true);
     else if (state.page === "returns") content = returnsPage();
     else if (state.page === "money") content = await moneyPage();
     else if (state.page === "reports") content = await reportsPage();
-    else if (state.page === "history") content = docsPage("История", state.docs, "Операций ещё не было.");
+    else if (state.page === "history") content = docsPage("История", state.docs, "Операций ещё не было. Приход и расход записываются в разделе «Остатки».", false);
     else content = await morePage();
   } catch (e) { content = [h("div", { class: "error" }, e.message)]; }
   if (mine === drawing) $("#main").replaceChildren(...content.flat().filter(Boolean));

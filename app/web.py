@@ -195,7 +195,13 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         done = sklad.returns_done(u)
         for d in done:
             d["actions"] = []
-        return web.json_response({"waiting": sklad.waiting_returns(u), "done": done})
+        return web.json_response({"waiting": sklad.waiting_returns(u), "done": done,
+                                  "skipped": sklad.skipped_returns(u), "utilized": sklad.utilized_returns(u)})
+
+    async def return_state(request):
+        data = await body(request)
+        sklad.return_state(request["user"], data["id"], data.get("state"))
+        return web.json_response({"ok": True})
 
     async def return_accept(request):
         data = await body(request)
@@ -386,7 +392,8 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         web.post("/api/product", product_save), web.post("/api/product/archive", product_archive),
         web.post("/api/cell", cell), web.post("/api/uzum", uzum_sync),
         web.get("/api/returns", returns), web.post("/api/returns/accept", return_accept),
-        web.post("/api/returns/hide", return_hide), web.post("/api/warehouse", warehouse_save),
+        web.post("/api/returns/hide", return_hide),
+        web.post("/api/returns/state", return_state), web.post("/api/warehouse", warehouse_save),
         web.get("/api/staff", staff), web.post("/api/staff", staff_save), web.post("/api/invite", invite),
         web.get("/api/journal", journal), web.post("/api/file", file_link), web.post("/api/import", import_file),
     ])
