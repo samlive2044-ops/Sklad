@@ -1,0 +1,630 @@
+"use strict";
+// All text goes into the page through textContent, never as HTML.
+const tg = window.Telegram && window.Telegram.WebApp;
+const initData = tg ? tg.initData : "";
+if (initData) { tg.ready(); tg.expand(); }
+
+const $ = (s) => document.querySelector(s);
+const state = { me: null, page: "stock", rows: [], docs: [], returns: { waiting: [], done: [] }, since: "", dash: {}, warehouse: "", q: "", status: "all", category: "", sort: "name", dir: 1 };
+
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
+    else if (key === "class") el.className = value;
+    else if (key === "value") el.value = value;
+    else el.setAttribute(key, value === true ? "" : value);
+  }
+  for (const child of children.flat()) {
+    if (child === null || child === undefined || child === false) continue;
+    el.append(child.nodeType ? child : document.createTextNode(String(child)));
+  }
+  return el;
+}
+const num = (n) => Number(n || 0).toLocaleString("ru-RU");
+const when = (ts) => new Date(ts * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+const role = () => state.me.user.role;
+const atLeast = (r) => ({ worker: 1, senior: 2, owner: 3 })[role()] >= ({ worker: 1, senior: 2, owner: 3 })[r];
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+
+let toastTimer;
+function toast(text) {
+  const t = $("#toast");
+  t.textContent = text; t.classList.add("on");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("on"), 3500);
+}
+
+// Reading works from the last saved copy without internet; new operations wait in a queue.
+async function api(path, body) {
+  try {
+    const data = await request(path, body);
+    setOffline(false);
+    if (body === undefined) store(CACHE + path, data);
+    return data;
+  } catch (e) {
+    if (e.status === 401) forgetCache();
+    if (e.status && ![502, 503, 504].includes(e.status)) throw e;
+    setOffline(true);
+    if (body === undefined) {
+      const saved = stored(CACHE + path, null);
+      if (saved) return saved;
+    } else if (path === "/api/docs") { enqueue(body); return { queued: true }; }
+    throw e;
+  }
+}
+async function request(path, body) {
+  const headers = {};
+  if (initData) headers["X-Init-Data"] = initData;
+  const options = { headers, credentials: "same-origin" };
+  if (body !== undefined) {
+    options.method = "POST"; headers["X-Sklad"] = "1";
+    if (body instanceof FormData) options.body = body;
+    else { headers["Content-Type"] = "application/json"; options.body = JSON.stringify(body); }
+  }
+  let response;
+  try { response = await fetch(path, options); } catch { throw new Error("Нет связи с сервером. Проверьте интернет."); }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) { const e = new Error(data.error || "Ошибка " + response.status); e.status = response.status; throw e; }
+  return data;
+}
+
+// ---------------------------------------------------------------- dialog
+const dialog = $("#dialog");
+function openDialog(title, ...content) {
+  dialog.replaceChildren(h("div", { class: "head" }, h("h1", null, title),
+    h("button", { class: "btn", type: "button", onclick: closeDialog, "aria-label": "Закрыть" }, "Закрыть")), ...content.filter(Boolean));
+  if (!dialog.open) dialog.showModal();
+}
+function closeDialog() { stopScan(); dialog.close(); }
+dialog.addEventListener("cancel", stopScan);
+
+function field(label, control) {
+  const id = "f" + uid();
+  control.id = id;
+  return h("div", null, h("label", { for: id }, label), control);
+}
+const select = (options, value, onchange) => {
+  const el = h("select", { onchange }, options.map(([v, t]) => h("option", { value: v }, t)));
+  el.value = value;
+  return el;
+};
+
+// A save button that shows the server error next to itself and cannot be pressed twice.
+function submit(text, work, cls = "btn primary") {
+  const error = h("div", { class: "error", role: "alert", hidden: true });
+  const button = h("button", { class: cls, type: "button" }, text);
+  button.addEventListener("click", async () => {
+    button.disabled = true; error.hidden = true;
+    try { await work(); }
+    catch (e) { error.textContent = e.message; error.hidden = false; }
+    finally { button.disabled = false; }
+  });
+  return h("div", null, error, h("div", { class: "foot" }, button));
+}
+
+// ---------------------------------------------------------------- barcode camera
+let scanner = null;
+function loadScanner() {
+  if (window.Html5Qrcode) return Promise.resolve();
+  return new Promise((ok, fail) => {
+    const s = h("script", { src: "https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" });
+    s.onload = ok; s.onerror = () => fail(new Error("Не удалось загрузить сканер"));
+    document.head.append(s);
+  });
+}
+function stopScan() {
+  const active = scanner; scanner = null;
+  if (active) active.stop().then(() => active.clear()).catch(() => {});
+  const box = $("#reader");
+  if (box) box.remove();
+}
+async function scan(host, onCode) {
+  stopScan();
+  try {
+    await loadScanner();
+    const box = h("div", { id: "reader" });
+    host.prepend(box);
+    scanner = new window.Html5Qrcode("reader");
+    await scanner.start({ facingMode: "environment" }, { fps: 10, qrbox: { width: 250, height: 140 } },
+      (code) => { stopScan(); onCode(code.trim()); }, () => {});
+  } catch {
+    stopScan();
+    toast("Камера не открылась. Введите штрихкод вручную.");
+  }
+}
+
+// ---------------------------------------------------------------- stock
+const FILTERS = [["all", "Все товары"], ["low", "Заканчиваются"], ["zero", "Нет на складе"], ["inbound", "Есть в пути"],
+  ["reserve", "В резерве"], ["defect", "Есть брак"], ["stale", "Залежались 30 дней"],
+  ["fbo", "Есть на Uzum FBO"], ["nofbo", "Есть у нас, нет на FBO"], ["oversold", "FBS больше, чем есть"]];
+const test = { all: () => true, low: (r) => r.low, zero: (r) => r.good <= 0, inbound: (r) => r.inbound > 0,
+  reserve: (r) => r.reserve > 0, defect: (r) => r.defect > 0, stale: (r) => r.stale,
+  fbo: (r) => r.fbo > 0, nofbo: (r) => r.on_uzum && r.fbo <= 0 && r.good > 0, oversold: (r) => r.oversold };
+
+function filtered() {
+  const q = state.q.toLowerCase();
+  return state.rows
+    .filter((r) => test[state.status](r) && (!state.category || r.category === state.category) &&
+      (!q || r.name.toLowerCase().includes(q) || r.article.toLowerCase().includes(q) || r.barcode.includes(q) || r.cell.toLowerCase().includes(q)))
+    .sort((a, b) => {
+      const x = a[state.sort], y = b[state.sort];
+      if (x === y) return a.name.localeCompare(b.name, "ru");
+      if (x === null) return 1;
+      if (y === null) return -1;
+      return (typeof x === "string" ? x.localeCompare(y, "ru") : x - y) * state.dir;
+    });
+}
+
+function stockTable() {
+  const cols = [["name", "Товар"], ["good", "На складе"], ["reserve", "Резерв"], ["available", "Свободно"],
+    ["inbound", "В пути к нам"], ["outbound", "Отправлено"], ["defect", "Брак"],
+    ...(state.uzum?.enabled || state.rows.some((r) => r.on_uzum) ? [["fbo", "Uzum FBO"], ["fbs", "FBS/DBS"]] : []),
+    ["total", "Всего"], ["days", "Хватит, дней"]];
+  const rows = filtered();
+  if (!state.rows.length) return h("div", { class: "card empty" }, "Товаров пока нет. ",
+    atLeast("senior") ? "Нажмите «Добавить товар» или загрузите Excel в разделе «Ещё»." : "Попросите старшего склада добавить товары.");
+  if (!rows.length) return h("div", { class: "card empty" }, "Ничего не найдено. Измените поиск или фильтр.");
+  const head = cols.map(([key, label]) => h("th", { "aria-sort": state.sort === key ? (state.dir > 0 ? "ascending" : "descending") : null },
+    h("button", { type: "button", onclick: () => { state.dir = state.sort === key ? -state.dir : 1; state.sort = key; drawTable(); } },
+      label + (state.sort === key ? (state.dir > 0 ? " ↑" : " ↓") : ""))));
+  const body = rows.map((r) => h("tr", null, cols.map(([key, label]) => {
+    if (key === "name") return h("td", null,
+      r.image ? h("img", { class: "thumb", src: r.image, alt: "", loading: "lazy" }) : null,
+      h("button", { class: "btn link", type: "button", onclick: () => productDialog(r.id) }, r.name), " ",
+      r.good <= 0 ? h("span", { class: "tag red" }, "нет") : r.low ? h("span", { class: "tag amber" }, "мало") : null,
+      h("span", { class: "sub" }, [r.article, r.category, r.cell && "ячейка " + r.cell].filter(Boolean).join(" · ")));
+    const value = r[key] === null ? "—" : num(r[key]);
+    return h("td", { "data-label": label, class: ["reserve", "inbound", "outbound", "defect"].includes(key) && !r[key] ? "zero" : null }, value,
+      key === "fbs" && r.schemes ? h("span", { class: "sub" }, r.schemes) : null,
+      key === "fbs" && r.oversold ? h("span", { class: "tag red" }, "больше склада") : null);
+  })));
+  return h("div", { class: "table" }, h("table", null, h("thead", null, h("tr", null, head)), h("tbody", null, body)));
+}
+function drawTable() { const box = $("#list"); if (box) box.replaceChildren(stockTable()); }
+
+function uzumLine() {
+  const u = state.uzum;
+  if (!u?.enabled) return null;
+  return h("div", { class: "head" }, h("span", { class: "sub" },
+    u.at ? "Uzum обновлён " + when(u.at) : "Uzum ещё не загружен", u.error ? h("span", { class: "tag red" }, u.error) : null),
+    atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: async (e) => {
+      e.target.disabled = true; toast("Загружаю остатки из Uzum…");
+      try {
+        const r = await api("/api/uzum", {});
+        toast(r.errors.length ? r.errors.join("; ") : `Uzum: ${r.skus} SKU, новых товаров ${r.created}`);
+      } catch (err) { toast(err.message); }
+      refresh();
+    } }, "Обновить из Uzum") : null);
+}
+
+function stockPage() {
+  const d = state.dash;
+  const kpi = (label, value, filter, warn) => h("button", { type: "button", class: "kpi" + (warn && value ? " warn" : ""),
+    onclick: () => { if (filter === "tasks") return go("tasks"); state.status = filter; render(); } },
+    h("span", null, label), h("strong", null, num(value)));
+  const categories = [...new Set(state.rows.map((r) => r.category).filter(Boolean))].sort();
+  const search = h("input", { type: "search", placeholder: "Название, артикул, штрихкод, ячейка", value: state.q,
+    "aria-label": "Поиск товара", oninput: (e) => { state.q = e.target.value.trim(); drawTable(); } });
+  const wh = select([["", "Все склады"], ...state.me.warehouses.map((w) => [String(w.id), w.name])], state.warehouse,
+    (e) => { state.warehouse = e.target.value; refresh(); });
+  const status = select(FILTERS, state.status, (e) => { state.status = e.target.value; drawTable(); });
+  const category = select([["", "Все категории"], ...categories.map((c) => [c, c])], state.category,
+    (e) => { state.category = e.target.value; drawTable(); });
+  const host = h("div");
+  return [
+    h("div", { class: "head" }, h("h1", null, "Остатки"), h("div", { class: "actions" },
+      atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: () => productForm() }, "Добавить товар") : null,
+      h("button", { class: "btn primary", type: "button", onclick: () => newDoc() }, "Новая операция"))),
+    h("div", { class: "kpis" },
+      kpi("Товаров", d.products, "all"), kpi("Штук на складах", d.good, "all"), kpi("В пути к нам", d.inbound, "inbound"),
+      kpi("Заканчиваются", d.low, "low", true), kpi("Открытые задания", d.tasks, "tasks"),
+      state.uzum?.enabled ? kpi("На Uzum FBO", d.fbo, "fbo") : null,
+      state.uzum?.enabled ? kpi("FBS больше склада", d.oversold, "oversold", true) : null,
+      d.value !== undefined ? kpi("Товара на сумму", d.value, "all") : null),
+    uzumLine(),
+    h("div", { class: "filters" }, search, wh, status, category,
+      h("button", { class: "btn", type: "button", onclick: () => scan(host, (code) => { state.q = code; search.value = code; drawTable(); }) }, "Скан")),
+    host,
+    h("div", { id: "list" }, stockTable()),
+  ];
+}
+
+// ---------------------------------------------------------------- product
+async function productDialog(id) {
+  let card;
+  try { card = await api("/api/product?id=" + id); } catch (e) { return toast(e.message); }
+  const p = card.product;
+  const places = card.places.map((place) => {
+    const input = h("input", { value: place.cell, placeholder: "например A-3", "aria-label": "Ячейка на складе " + place.name,
+      onchange: async (e) => {
+        try { await api("/api/cell", { product_id: p.id, warehouse_id: place.id, cell: e.target.value }); toast("Ячейка сохранена"); refresh(); }
+        catch (err) { toast(err.message); }
+      } });
+    return h("div", { class: "line three" }, h("div", null, h("b", null, place.name),
+      h("span", { class: "sub" }, `на складе ${num(place.good)} · резерв ${num(place.reserve)} · брак ${num(place.defect)}`)),
+      h("span", { class: "sub" }, "ячейка"), input);
+  });
+  openDialog(p.name,
+    photoBlock(p, card.uzum.find((u) => u.image)?.image),
+    h("p", { class: "sub" }, [p.article && "артикул " + p.article, p.barcode && "штрихкод " + p.barcode, p.category,
+      "минимум " + num(p.min_qty), p.cost !== undefined && "себестоимость " + num(p.cost), p.price ? "цена продажи " + num(p.price) : ""].filter(Boolean).join(" · ")),
+    ...places,
+    card.uzum.length ? h("h2", null, "На Uzum") : null,
+    card.uzum.length ? h("ul", null, card.uzum.map((u) => h("li", null,
+      `${u.shop} · SKU ${u.sku_id} · FBO ${num(u.fbo)} · ${[u.fbs_on && "FBS", u.dbs_on && "DBS"].filter(Boolean).join("+") || "FBS/DBS"} ${num(u.fbs)}`,
+      u.listed && atLeast("senior") && state.me.uzum ? h("button", { class: "btn", type: "button", onclick: () => fbsForm(p, u) }, "Изменить FBS") : null))) : null,
+    h("h2", null, "История"),
+    card.history.length ? h("ul", null, card.history.map((m) => h("li", null,
+      `${when(m.at)} · ${state.me.types[m.type]} №${m.doc_id} · ${m.qty > 0 ? "+" : ""}${m.qty}${m.bucket === "defect" ? " брак" : ""} · ${m.warehouse} · ${m.user || ""}`)))
+      : h("p", { class: "sub" }, "Движений ещё не было."),
+    atLeast("senior") ? h("div", { class: "foot" },
+      atLeast("owner") ? h("button", { class: "btn danger", type: "button", onclick: async () => {
+        if (!confirm("Убрать товар из списка?")) return;
+        try { await api("/api/product/archive", { id: p.id }); closeDialog(); refresh(); } catch (e) { toast(e.message); }
+      } }, "Убрать товар") : null,
+      h("button", { class: "btn", type: "button", onclick: () => productForm(p) }, "Изменить")) : null);
+}
+
+function productForm(p = {}) {
+  const input = (value, extra) => h("input", { value: value ?? "", ...extra });
+  const name = input(p.name), article = input(p.article), barcode = input(p.barcode), category = input(p.category);
+  const min = input(p.min_qty || "", { type: "number", min: "0", inputmode: "numeric" });
+  const cost = atLeast("owner") ? input(p.cost || "", { type: "number", min: "0", inputmode: "numeric" }) : null;
+  const price = atLeast("owner") ? input(p.price || "", { type: "number", min: "0", inputmode: "numeric" }) : null;
+  const host = h("div");
+  openDialog(p.id ? "Изменить товар" : "Новый товар", host,
+    field("Название", name), field("Артикул", article), field("Штрихкод", barcode),
+    h("button", { class: "btn", type: "button", onclick: () => scan(host, (c) => { barcode.value = c; }) }, "Сканировать штрихкод"),
+    field("Категория", category), field("Минимальный остаток (предупредить, когда меньше)", min),
+    cost ? field("Себестоимость, сум (видите только вы)", cost) : null,
+    price ? field("Цена продажи, сум", price) : null,
+    submit("Сохранить", async () => {
+      const body = { id: p.id, name: name.value, article: article.value, barcode: barcode.value, category: category.value, min_qty: min.value || 0 };
+      if (cost) body.cost = cost.value || 0;
+      if (price) body.price = price.value || 0;
+      await api("/api/product", body);
+      closeDialog(); toast("Товар сохранён"); refresh();
+    }));
+}
+
+// ---------------------------------------------------------------- new operation
+const KINDS = [["supply", "Поставка (товар заказан или едет)", "senior"], ["ship", "Отгрузка", "worker"],
+  ["return", "Возврат", "worker"], ["transfer", "Перемещение между складами", "worker"],
+  ["writeoff", "Списание", "worker"], ["count", "Пересчёт склада", "worker"]];
+
+function newDoc(kind) {
+  if (!state.rows.length) return toast("Сначала добавьте товары");
+  if (!kind) {
+    return openDialog("Новая операция", ...KINDS.filter((k) => atLeast(k[2])).map(([v, t]) =>
+      h("p", null, h("button", { class: "btn", type: "button", style: "width:100%", onclick: () => newDoc(v) }, t))));
+  }
+  const lines = new Map();
+  const key = uid();
+  const warehouses = state.me.warehouses.map((w) => [String(w.id), w.name]);
+  const wh = select(warehouses, state.warehouse || warehouses[0][0], () => drawLines());
+  const to = select(warehouses, (warehouses[1] || warehouses[0])[0]);
+  const channel = select(Object.entries(state.me.channels), "uzum");
+  const party = h("input", { placeholder: "поставщик, клиент или номер накладной" });
+  const eta = h("input", { type: "date" });
+  const planned = h("input", { type: "checkbox", style: "width:auto;min-height:0" });
+  const comment = h("textarea");
+  const list = h("div");
+  const results = h("div", { class: "pick", hidden: true });
+  const search = h("input", { type: "search", placeholder: "Найдите товар: название, артикул, штрихкод", "aria-label": "Добавить товар" });
+  const host = h("div");
+
+  function add(r, extra = 1) {
+    const line = lines.get(r.id);
+    if (line) { if (kind !== "count") line.qty = Number(line.qty || 0) + extra; else line.qty = Number(line.qty || 0) + 1; }
+    else lines.set(r.id, { row: r, qty: kind === "count" ? "" : 1, defect: "" });
+    search.value = ""; results.hidden = true; drawLines();
+  }
+  function drawResults() {
+    const q = search.value.trim().toLowerCase();
+    const found = q ? state.rows.filter((r) => r.name.toLowerCase().includes(q) || r.article.toLowerCase().includes(q) || r.barcode.includes(q)).slice(0, 20) : [];
+    results.replaceChildren(...found.map((r) => h("button", { type: "button", onclick: () => add(r) }, `${r.name} · свободно ${num(r.available)}`)));
+    results.hidden = !found.length;
+  }
+  search.addEventListener("input", drawResults);
+  search.addEventListener("keydown", (e) => {   // a USB barcode reader types the code and presses Enter
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    const code = search.value.trim();
+    const exact = state.rows.find((r) => r.barcode === code || r.article === code);
+    if (exact) add(exact);
+  });
+  function drawLines() {
+    list.replaceChildren(...[...lines.values()].map((l) => {
+      const qty = h("input", { type: "number", min: "0", inputmode: "numeric", value: l.qty, "aria-label": "Количество: " + l.row.name,
+        placeholder: kind === "count" ? "факт" : "шт", oninput: (e) => { l.qty = e.target.value; } });
+      const second = kind === "return"
+        ? h("input", { type: "number", min: "0", inputmode: "numeric", value: l.defect, placeholder: "брак", "aria-label": "Брак: " + l.row.name, oninput: (e) => { l.defect = e.target.value; } })
+        : h("button", { class: "btn danger", type: "button", "aria-label": "Убрать " + l.row.name, onclick: () => { lines.delete(l.row.id); drawLines(); } }, "✕");
+      return h("div", { class: kind === "return" ? "line three" : "line" }, h("div", null, l.row.name,
+        h("span", { class: "sub" }, kind === "count" ? "сколько лежит на самом деле" : "свободно " + num(l.row.available))), qty, second);
+    }));
+  }
+
+  openDialog(state.me.types[kind], host,
+    field(kind === "supply" || kind === "return" ? "На какой склад" : "Со склада", wh),
+    kind === "transfer" ? field("На склад", to) : null,
+    kind === "ship" ? field("Куда", channel) : null,
+    ["supply", "ship", "return"].includes(kind) ? field("Кому / от кого", party) : null,
+    kind === "supply" ? field("Когда ждём", eta) : null,
+    kind === "supply" ? h("label", null, planned, " Ещё не выехала (только план)") : null,
+    h("label", null, "Товары"),
+    h("div", { class: "row" }, search, h("button", { class: "btn", type: "button", onclick: () => scan(host, (code) => {
+      const found = state.rows.find((r) => r.barcode === code);
+      if (found) add(found); else toast("Товара со штрихкодом " + code + " нет");
+    }) }, "Скан")),
+    results, list,
+    field(kind === "writeoff" ? "Причина списания (обязательно)" : "Комментарий", comment),
+    submit("Сохранить", async () => {
+      const items = [...lines.values()].map((l) => {
+        if (kind === "count" && l.qty === "") throw new Error("Укажите, сколько насчитали: " + l.row.name);
+        return { product_id: l.row.id, qty: l.qty === "" ? 0 : l.qty, defect_qty: l.defect || 0 };
+      });
+      const saved = await api("/api/docs", { type: kind, client_key: key, warehouse_id: wh.value, to_warehouse_id: to.value,
+        channel: channel.value, party: party.value, eta: eta.value, planned: planned.checked, comment: comment.value, lines: items });
+      closeDialog(); toast(saved.queued ? "Нет интернета: операция отправится позже" : "Сохранено"); refresh();
+    }));
+}
+
+// ---------------------------------------------------------------- tasks and history
+const ACTIONS = { send: { supply: "Выехала", ship: "Отправить", transfer: "Отправить" }, deliver: { ship: "Доставлено" },
+  receive: { supply: "Принять товар", transfer: "Принять" }, approve: { writeoff: "Подтвердить", count: "Подтвердить" }, cancel: {} };
+const COLORS = { planned: "amber", transit: "blue", sent: "blue", pending: "amber", done: "green", received: "green", canceled: "" };
+
+function docCard(d) {
+  const late = d.type === "supply" && d.eta && d.eta < state.me.today && ["planned", "transit"].includes(d.status);
+  return h("div", { class: "card" },
+    h("div", { class: "head" }, h("b", null, `${state.me.types[d.type]} №${d.id}`),
+      h("div", null, late ? h("span", { class: "tag red" }, "опаздывает") : null, " ",
+        h("span", { class: "tag " + COLORS[d.status] }, state.me.statuses[d.status]))),
+    h("span", { class: "sub" }, [d.warehouse + (d.to_warehouse ? " → " + d.to_warehouse : ""), state.me.channels[d.channel], d.party,
+      d.eta && "ждём " + d.eta, `${d.author || ""} ${when(d.created_at)}`, d.comment].filter(Boolean).join(" · ")),
+    h("ul", null, d.lines.map((l) => h("li", null, l.name + " — " + num(l.qty) + " шт" +
+      (d.type === "count" ? ` (по учёту было ${num(l.done_qty)})` : d.status === "received" ? `, принято ${num(l.done_qty)}, брак ${num(l.defect_qty)}` : d.type === "return" && l.defect_qty ? `, брак ${num(l.defect_qty)} шт` : "")))),
+    h("div", { class: "actions" }, d.actions.map((a) => h("button", { type: "button",
+      class: "btn " + (a === "cancel" ? "danger" : "primary"), onclick: (e) => act(d, a, e.target) },
+      a === "cancel" ? "Отменить" : ACTIONS[a][d.type])),
+      atLeast("owner") && PRICED.includes(d.type) && d.status !== "canceled"
+        ? h("button", { class: "btn", type: "button", onclick: () => priceForm(d) }, "Цены") : null));
+}
+
+async function act(d, action, button) {
+  if (d.type === "supply" && action === "receive") return receiveForm(d);
+  if (action === "cancel" && !confirm("Отменить операцию №" + d.id + "?")) return;
+  button.disabled = true;
+  try { await api("/api/doc/act", { id: d.id, action }); toast("Готово"); }
+  catch (e) { toast(e.message); }
+  refresh();
+}
+
+function receiveForm(d) {
+  const inputs = d.lines.map((l) => ({ line: l,
+    good: h("input", { type: "number", min: "0", inputmode: "numeric", value: l.qty, "aria-label": "Годные: " + l.name }),
+    bad: h("input", { type: "number", min: "0", inputmode: "numeric", placeholder: "0", "aria-label": "Брак: " + l.name }) }));
+  const rest = h("input", { type: "checkbox", style: "width:auto;min-height:0", checked: true });
+  openDialog("Приёмка поставки №" + d.id,
+    h("div", { class: "line three sub" }, h("span", null, "Товар (ожидали)"), h("span", null, "Годные"), h("span", null, "Брак")),
+    ...inputs.map((i) => h("div", { class: "line three" }, h("div", null, i.line.name, h("span", { class: "sub" }, "ожидали " + num(i.line.qty))), i.good, i.bad)),
+    h("label", null, rest, " Чего не хватает, оставить «в пути»"),
+    submit("Принять на склад", async () => {
+      await api("/api/doc/act", { id: d.id, action: "receive", keep_rest: rest.checked,
+        lines: inputs.map((i) => ({ line_id: i.line.id, done_qty: i.good.value || 0, defect_qty: i.bad.value || 0 })) });
+      closeDialog(); toast("Товар принят"); refresh();
+    }));
+}
+
+function docsPage(title, items, emptyText) {
+  return [h("div", { class: "head" }, h("h1", null, title),
+    h("button", { class: "btn primary", type: "button", onclick: () => newDoc() }, "Новая операция")),
+    items.length ? items.map(docCard) : h("div", { class: "card empty" }, emptyText)];
+}
+
+// ---------------------------------------------------------------- returns
+const RETURN_STATUS = { PENDING: "Ждёт получения", COMPLETED: "Выдан Uzum" };
+const RETURN_TYPE = { DEFECTED: "брак", RETURN: "возврат", FBS: "FBS" };
+
+function acceptForm(r) {
+  const wh = select(state.me.warehouses.map((w) => [String(w.id), w.name]), String(state.me.warehouses[0].id));
+  const defect = r.type === "DEFECTED";
+  const inputs = r.lines.map((l) => ({ line: l,
+    good: h("input", { type: "number", min: "0", inputmode: "numeric", value: defect ? 0 : l.qty, "aria-label": "Годные: " + l.name }),
+    bad: h("input", { type: "number", min: "0", inputmode: "numeric", value: defect ? l.qty : "", placeholder: "0", "aria-label": "Брак: " + l.name }) }));
+  openDialog("Приёмка возврата №" + r.number, field("На какой склад", wh),
+    h("p", { class: "sub" }, "Посчитайте, что реально приехало."),
+    h("div", { class: "line three sub" }, h("span", null, "Товар (по Uzum)"), h("span", null, "Годные"), h("span", null, "Брак")),
+    ...inputs.map((i) => h("div", { class: "line three" }, h("div", null, i.line.name, h("span", { class: "sub" }, "по накладной " + num(i.line.qty))), i.good, i.bad)),
+    submit("Принять на склад", async () => {
+      await api("/api/returns/accept", { id: r.id, warehouse_id: wh.value,
+        lines: inputs.map((i) => ({ product_id: i.line.product_id, qty: i.good.value || 0, defect_qty: i.bad.value || 0 })) });
+      closeDialog(); toast("Возврат принят"); refresh();
+    }));
+}
+
+function returnCard(r) {
+  return h("div", { class: "card" },
+    h("div", { class: "head" }, h("b", null, "Возврат №" + r.number),
+      h("span", { class: "tag " + (r.status === "COMPLETED" ? "blue" : "amber") }, RETURN_STATUS[r.status] || r.status)),
+    h("span", { class: "sub" }, [r.shop, RETURN_TYPE[r.type], r.created && "создан " + r.created].filter(Boolean).join(" · ")),
+    r.paid_from ? h("div", null, h("span", { class: "tag red" }, "платное хранение с " + r.paid_from)) : null,
+    h("ul", null, r.lines.length ? r.lines.map((l) => h("li", null, `${l.name} — ${num(l.qty)} шт`)) : h("li", null, "состав пока не получен")),
+    h("div", { class: "actions" },
+      r.lines.length ? h("button", { class: "btn primary", type: "button", onclick: () => acceptForm(r) }, "Принять на склад") : null,
+      atLeast("senior") ? h("button", { class: "btn danger", type: "button", onclick: async () => {
+        if (!confirm("Убрать возврат №" + r.number + " без приёмки? Остатки не изменятся.")) return;
+        try { await api("/api/returns/hide", { id: r.id }); } catch (e) { toast(e.message); }
+        refresh();
+      } }, "Не принимать") : null));
+}
+
+function returnsPage() {
+  const list = h("div");
+  const draw = () => {
+    const from = state.since ? new Date(state.since + "T00:00:00").getTime() / 1000 : 0;
+    const items = state.returns.done.filter((d) => d.created_at >= from);
+    list.replaceChildren(...(items.length ? items.map(docCard) : [h("div", { class: "card empty" }, "Принятых возвратов нет.")]));
+  };
+  const since = h("input", { type: "date", value: state.since, onchange: (e) => { state.since = e.target.value; draw(); } });
+  draw();
+  return [
+    h("div", { class: "head" }, h("h1", null, "Возвраты"),
+      h("button", { class: "btn primary", type: "button", onclick: () => newDoc("return") }, "Новый возврат вручную")),
+    uzumLine(),
+    h("h2", null, `Из Uzum, ждут приёмки (${state.returns.waiting.length})`),
+    state.returns.waiting.length ? state.returns.waiting.map(returnCard)
+      : h("div", { class: "card empty" }, state.uzum?.enabled ? "Новых возвратов из Uzum нет." : "Возвраты из Uzum появятся, когда будет задан ключ API."),
+    h("h2", null, "Принятые на склад"),
+    field("Показать с даты", since), list,
+  ];
+}
+
+// ---------------------------------------------------------------- more: staff, warehouses, excel, journal
+async function download(kind) {
+  try {
+    const { url } = await api("/api/file", { kind });
+    const full = location.origin + url;
+    if (initData && tg.openLink) tg.openLink(full); else location.href = url;
+  } catch (e) { toast(e.message); }
+}
+
+async function morePage() {
+  const blocks = [h("div", { class: "head" }, h("h1", null, "Ещё"))];
+  blocks.push(h("div", { class: "card" }, h("b", null, "Разделы и печать"), h("div", { class: "actions" },
+    atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => go("money") }, "Деньги") : null,
+    atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: () => go("reports") }, "Отчёты") : null,
+    h("button", { class: "btn", type: "button", onclick: labelsForm }, "Этикетки"),
+    atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => download("backup") }, "Скачать копию базы") : null)));
+  blocks.push(h("div", { class: "card" }, h("b", null, "Excel"), h("div", { class: "actions" },
+    h("button", { class: "btn", type: "button", onclick: () => download("stock") }, "Скачать остатки"),
+    atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => download("template") }, "Шаблон для загрузки") : null,
+    atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: importForm }, "Загрузить из Excel") : null)));
+  if (atLeast("owner")) {
+    const { staff } = await api("/api/staff");
+    blocks.push(h("div", { class: "card" }, h("b", null, "Сотрудники"),
+      ...staff.map((s) => h("div", { class: "head" }, h("span", null, s.name, " ", h("span", { class: "tag" + (s.active ? " green" : "") },
+        s.active ? ({ owner: "Владелец", senior: "Старший", worker: "Кладовщик" })[s.role] : "отключён")),
+        s.role === "owner" ? null : h("button", { class: "btn" + (s.active ? " danger" : ""), type: "button", onclick: async () => {
+          if (s.active && !confirm("Отключить " + s.name + "?")) return;
+          try { await api("/api/staff", { id: s.id, active: !s.active }); render(); } catch (e) { toast(e.message); }
+        } }, s.active ? "Отключить" : "Включить"))),
+      h("button", { class: "btn", type: "button", onclick: inviteForm }, "Пригласить сотрудника")));
+    blocks.push(h("div", { class: "card" }, h("b", null, "Склады"),
+      ...state.me.warehouses.map((w) => h("div", { class: "head" }, h("span", null, w.name),
+        h("button", { class: "btn", type: "button", onclick: () => warehouseForm(w) }, "Переименовать"))),
+      h("button", { class: "btn", type: "button", onclick: () => warehouseForm({}) }, "Добавить склад")));
+  }
+  if (atLeast("senior")) {
+    const { events } = await api("/api/journal");
+    blocks.push(h("div", { class: "card" }, h("b", null, "Журнал действий"),
+      events.length ? h("ul", null, events.slice(0, 60).map((e) => h("li", null, `${when(e.at)} · ${e.user || ""} · ${e.text}`)))
+        : h("p", { class: "sub" }, "Пока пусто.")));
+  }
+  blocks.push(h("p", null, h("span", { class: "sub" }, `${state.me.user.name} · ${state.me.user.role_name}`),
+    initData ? null : h("button", { class: "btn", type: "button", onclick: async () => { await api("/api/logout", {}); forgetCache(); location.reload(); } }, "Выйти")));
+  return blocks;
+}
+
+function inviteForm() {
+  const name = h("input");
+  const kind = select([["worker", "Кладовщик"], ["senior", "Старший склада"]], "worker");
+  const out = h("div");
+  openDialog("Пригласить сотрудника", field("Имя", name), field("Роль", kind),
+    submit("Создать ссылку", async () => {
+      const r = await api("/api/invite", { name: name.value, role: kind.value });
+      if (!r.link) throw new Error("Бот ещё не подключён: добавьте BOT_TOKEN в настройки и перезапустите.");
+      const link = h("input", { value: r.link, readonly: true, "aria-label": "Ссылка-приглашение" });
+      out.replaceChildren(h("p", null, "Отправьте эту ссылку сотруднику. Она одноразовая, действует 2 дня."), link,
+        h("button", { class: "btn", type: "button", onclick: () => { link.select(); navigator.clipboard?.writeText(r.link); toast("Скопировано"); } }, "Копировать"));
+    }), out);
+}
+
+function warehouseForm(w) {
+  const name = h("input", { value: w.name || "" });
+  openDialog(w.id ? "Склад" : "Новый склад", field("Название", name), submit("Сохранить", async () => {
+    await api("/api/warehouse", { id: w.id, name: name.value });
+    closeDialog(); await loadMe(); refresh();
+  }));
+}
+
+function importForm() {
+  const wh = select(state.me.warehouses.map((w) => [String(w.id), w.name]), String(state.me.warehouses[0].id));
+  const file = h("input", { type: "file", accept: ".xlsx" });
+  openDialog("Загрузить товары из Excel",
+    h("p", { class: "sub" }, "Используйте шаблон. Колонка «Количество» запишется как пересчёт выбранного склада."),
+    field("Склад", wh), field("Файл", file), submit("Загрузить", async () => {
+      if (!file.files[0]) throw new Error("Выберите файл");
+      const form = new FormData();
+      form.append("warehouse_id", wh.value); form.append("file", file.files[0]);
+      const r = await api("/api/import", form);
+      closeDialog(); toast(`Добавлено ${r.added}, обновлено ${r.updated}`); refresh();
+    }));
+}
+
+// ---------------------------------------------------------------- pages
+const PAGES = [["stock", "Остатки"], ["tasks", "Задания"], ["returns", "Возвраты"], ["history", "История"],
+  ["money", "Деньги", "owner"], ["reports", "Отчёты", "senior"], ["more", "Ещё"]];
+function drawNav() {
+  $("#nav").replaceChildren(h("b", null, "Склад"), h("small", null, state.me.user.name),
+    ...PAGES.filter((p) => !p[2] || atLeast(p[2])).map(([id, label, only]) => h("button", { type: "button", class: only ? "desktop" : null,
+      "aria-current": state.page === id ? "page" : null, onclick: () => go(id) },
+      label, id === "tasks" && state.dash.tasks ? h("span", { class: "count" }, state.dash.tasks) : null,
+      id === "returns" && state.returns.waiting.length ? h("span", { class: "count" }, state.returns.waiting.length) : null)));
+}
+let drawing = 0;
+async function render() {
+  const mine = ++drawing;
+  drawNav();
+  let content;
+  try {
+    if (state.page === "stock") content = stockPage();
+    else if (state.page === "tasks") content = docsPage("Задания", state.docs.filter((d) => ["planned", "transit", "sent", "pending"].includes(d.status)), "Открытых заданий нет.");
+    else if (state.page === "returns") content = returnsPage();
+    else if (state.page === "money") content = await moneyPage();
+    else if (state.page === "reports") content = await reportsPage();
+    else if (state.page === "history") content = docsPage("История", state.docs, "Операций ещё не было.");
+    else content = await morePage();
+  } catch (e) { content = [h("div", { class: "error" }, e.message)]; }
+  if (mine === drawing) $("#main").replaceChildren(...content.flat().filter(Boolean));
+}
+async function refresh() {
+  try {
+    const [stock, dash, docs, returns] = await Promise.all([api("/api/stock" + (state.warehouse ? "?warehouse=" + state.warehouse : "")),
+      api("/api/dashboard"), api("/api/docs"), api("/api/returns")]);
+    state.returns = returns;
+    state.rows = stock.rows; state.uzum = stock.uzum; state.dash = dash; state.docs = docs.docs;
+  } catch (e) {
+    if (e.status === 401) return gate(e.message);
+    return toast(e.message);
+  }
+  await render();
+}
+function go(page) { state.page = page; window.scrollTo(0, 0); render(); }
+async function loadMe() { state.me = await api("/api/me"); }
+function gate(message) {
+  $("#nav").hidden = true;
+  $("#main").style.margin = "0 auto";
+  $("#main").replaceChildren(h("div", { class: "gate" }, h("h1", null, "Склад"), h("p", null, message),
+    h("p", { class: "sub" }, "С телефона: кнопка «Открыть склад» в боте. С компьютера: напишите боту /site.")));
+}
+
+// Other people work at the same time: update quietly, but never under someone's fingers.
+let signature = "";
+setInterval(async () => {
+  if (!state.me || document.hidden || dialog.open || ["INPUT", "SELECT"].includes(document.activeElement?.tagName) || ["more", "money", "reports"].includes(state.page)) return;
+  try {
+    const [docs, returns] = await Promise.all([api("/api/docs"), api("/api/returns")]);
+    const next = JSON.stringify([docs.docs.map((d) => [d.id, d.status]), returns.waiting.map((r) => [r.id, r.status])]);
+    if (next !== signature) { signature = next; await refresh(); }
+  } catch { /* the next tick tries again */ }
+}, 10000);
+
+(async () => {
+  try { await loadMe(); } catch (e) { return gate(e.message); }
+  await refresh();
+  drawBanner();
+  flushQueue();
+})();

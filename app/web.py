@@ -1,0 +1,356 @@
+"""Website and Telegram Mini App: the same pages and JSON API for both."""
+from __future__ import annotations
+
+import html
+import json
+import logging
+import re
+import secrets
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from aiohttp import web
+from aiogram.utils.web_app import safe_parse_webapp_init_data
+
+from . import excel
+from .money import Money
+from .core import (CHANNELS, ROLE_NAMES, STATUS_NAMES, TYPES, Forbidden, Sklad, SkladError, as_int, need, today)
+
+log = logging.getLogger("web")
+STATIC = Path(__file__).resolve().parent.parent / "webapp"
+COOKIE = "sklad"
+SESSION_TTL = 30 * 86400
+CSP = ("default-src 'self'; script-src 'self' https://telegram.org https://unpkg.com; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data: blob: https://*.uzum.uz; media-src 'self' blob:; connect-src 'self' https://telegram.org; "
+       "frame-ancestors 'self' https://web.telegram.org; base-uri 'none'; form-action 'self'")
+
+
+def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name: str = "", uzum=None, data_dir=None) -> web.Application:
+    secure = public_url.startswith("https://")
+    money = Money(sklad)
+    photos = Path(data_dir or ".") / "photos"
+
+    def current_user(request: web.Request) -> dict | None:
+        init_data = request.headers.get("X-Init-Data", "")
+        if init_data and bot_token:
+            try:
+                data = safe_parse_webapp_init_data(bot_token, init_data)
+            except ValueError:
+                return None
+            when = data.auth_date
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            if not data.user or (datetime.now(timezone.utc) - when).total_seconds() > 86400:
+                return None
+            return sklad.user_by_tg(data.user.id)
+        token = request.cookies.get(COOKIE, "")
+        if not token:
+            return None
+        # a browser cookie is sent automatically, so changes also need our own header (other sites cannot add it)
+        if request.method == "POST" and request.headers.get("X-Sklad") != "1":
+            return None
+        return sklad.check_token(token, "session")
+
+    @web.middleware
+    async def guard(request: web.Request, handler):
+        try:
+            if request.path.startswith("/api/"):
+                user = current_user(request)
+                if not user:
+                    return web.json_response({"error": "Нет доступа. Откройте склад через бота."}, status=401)
+                request["user"] = user
+            response = await handler(request)
+        except Forbidden as e:
+            response = web.json_response({"error": str(e)}, status=403)
+        except SkladError as e:
+            response = web.json_response({"error": str(e)}, status=400)
+        except web.HTTPException:
+            raise
+        except (KeyError, TypeError, ValueError, AttributeError):
+            log.exception("bad request %s", request.path)
+            response = web.json_response({"error": "Неверные данные запроса"}, status=400)
+        except Exception:
+            log.exception("error %s", request.path)
+            response = web.json_response({"error": "Ошибка на сервере. Действие не выполнено."}, status=500)
+        response.headers["Content-Security-Policy"] = CSP
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    async def body(request) -> dict:
+        try:
+            data = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise SkladError("Неверные данные запроса") from None
+        if not isinstance(data, dict):
+            raise SkladError("Неверные данные запроса")
+        return data
+
+    def page(name: str, kind: str):
+        async def handler(_):
+            return web.Response(body=(STATIC / name).read_bytes(), content_type=kind, charset="utf-8")
+        return handler
+
+    async def manifest(_):
+        return web.json_response({"name": "Склад", "short_name": "Склад", "start_url": "/", "display": "standalone",
+                                  "background_color": "#f8fafc", "theme_color": "#1e293b",
+                                  "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}]})
+
+    async def icon(_):
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" rx="20" '
+               'fill="#1e293b"/><path d="M18 42 48 22l30 20v32H18z" fill="none" stroke="#34d399" stroke-width="6" '
+               'stroke-linejoin="round"/><path d="M34 74V52h28v22M34 63h28" fill="none" stroke="#34d399" stroke-width="6"/></svg>')
+        return web.Response(text=svg, content_type="image/svg+xml")
+
+    async def health(_):
+        return web.json_response({"ok": True})
+
+    # -------------------------------------------------------- sign in by a one time link from the bot
+    def simple_page(inner: str) -> web.Response:
+        return web.Response(content_type="text/html", text=(
+            '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<link rel="stylesheet" href="/static/app.css"><title>Склад</title><main class="gate">' + inner + "</main>"))
+
+    async def login_page(request):
+        # a button, not an automatic sign in: link previews must not spend the one time token
+        token = html.escape(request.query.get("t", ""), quote=True)
+        return simple_page('<h1>Склад</h1><p>Войти на этом устройстве?</p><form method="post" action="/login">'
+                           f'<input type="hidden" name="t" value="{token}"><button class="btn primary">Войти</button></form>')
+
+    async def login(request):
+        form = await request.post()
+        user = sklad.check_token(str(form.get("t", "")), "login", consume=True)
+        if not user:
+            return simple_page("<h1>Ссылка не действует</h1><p>Она одноразовая и живёт 10 минут. "
+                               "Напишите боту /site, чтобы получить новую.</p>")
+        response = web.Response(status=303, headers={"Location": "/"})
+        response.set_cookie(COOKIE, sklad.make_token(user["id"], "session", SESSION_TTL), max_age=SESSION_TTL,
+                            httponly=True, samesite="Lax", secure=secure, path="/")
+        return response
+
+    async def logout(request):
+        sklad.db.run("DELETE FROM tokens WHERE user_id=? AND kind='session'", request["user"]["id"])
+        response = web.json_response({"ok": True})
+        response.del_cookie(COOKIE, path="/")
+        return response
+
+    # -------------------------------------------------------- API
+    async def me(request):
+        u = request["user"]
+        return web.json_response({
+            "user": {"id": u["id"], "name": u["name"], "role": u["role"], "role_name": ROLE_NAMES[u["role"]]},
+            "warehouses": sklad.warehouses(), "types": TYPES, "statuses": STATUS_NAMES, "channels": CHANNELS,
+            "today": today(), "bot": bot_name, "uzum": bool(uzum and uzum.enabled)})
+
+    async def dashboard(request):
+        return web.json_response(sklad.dashboard(request["user"]))
+
+    async def stock(request):
+        wid = request.query.get("warehouse") or None
+        return web.json_response({"rows": sklad.stock(request["user"], wid), "uzum": uzum.status() if uzum else None})
+
+    async def uzum_sync(request):
+        need(request["user"], 2)
+        if not (uzum and uzum.enabled):
+            raise SkladError("Ключ Uzum не задан в настройках сервера (UZUM_ACCOUNTS)")
+        if uzum.lock.locked():
+            raise SkladError("Остатки уже обновляются, подождите минуту")
+        return web.json_response(await uzum.run())
+
+    async def returns(request):
+        u = request["user"]
+        done = sklad.returns_done(u)
+        for d in done:
+            d["actions"] = []
+        return web.json_response({"waiting": sklad.waiting_returns(u), "done": done})
+
+    async def return_accept(request):
+        data = await body(request)
+        return web.json_response(sklad.accept_return(request["user"], data["id"], data["warehouse_id"], data["lines"]))
+
+    async def return_hide(request):
+        sklad.hide_return(request["user"], (await body(request))["id"])
+        return web.json_response({"ok": True})
+
+    async def money_get(request):
+        return web.json_response(money.overview(request["user"]))
+
+    async def partner_save(request):
+        return web.json_response({"id": money.save_partner(request["user"], await body(request))})
+
+    async def payment_add(request):
+        return web.json_response({"id": money.add_payment(request["user"], await body(request))})
+
+    async def payment_delete(request):
+        money.delete_payment(request["user"], (await body(request))["id"])
+        return web.json_response({"ok": True})
+
+    async def doc_money_get(request):
+        return web.json_response(money.doc_money(request["user"], request.query.get("id", "")))
+
+    async def doc_money_set(request):
+        return web.json_response(money.set_doc_money(request["user"], await body(request)))
+
+    async def report(request):
+        q, u = request.query, request["user"]
+        kind = q.get("kind")
+        if kind == "profit":
+            return web.json_response(money.profit(u, q.get("from", ""), q.get("to", "")))
+        if kind == "movement":
+            return web.json_response(money.movement(u, q.get("from", ""), q.get("to", "")))
+        return web.json_response(money.purchase(u, q.get("days") or 45))
+
+    async def barcodes(request):
+        return web.json_response({"made": sklad.make_barcodes(request["user"])})
+
+    async def fbs(request):
+        need(request["user"], 2)
+        if not (uzum and uzum.enabled):
+            raise SkladError("Ключ Uzum не задан в настройках сервера (UZUM_ACCOUNTS)")
+        data = await body(request)
+        return web.json_response({"amount": await uzum.set_fbs(request["user"], data["sku_id"], data["amount"])})
+
+    async def photo_upload(request):
+        need(request["user"], 2)
+        form = await request.post()
+        upload = form.get("file")
+        if not isinstance(upload, web.FileField):
+            raise SkladError("Выберите фото")
+        content = upload.file.read()
+        kinds = {b"\xff\xd8\xff": "jpg", b"\x89PNG": "png", b"RIFF": "webp"}
+        ext = next((e for magic, e in kinds.items() if content.startswith(magic)), None)
+        if not ext or len(content) > 3 * 1024 * 1024:
+            raise SkladError("Нужно фото JPG, PNG или WEBP до 3 МБ")
+        pid = sklad.product(form.get("product_id"))["id"]
+        name = f"{secrets.token_hex(16)}.{ext}"  # unguessable: <img> tags cannot send the Mini App header
+        photos.mkdir(parents=True, exist_ok=True)
+        (photos / name).write_bytes(content)
+        old = sklad.set_photo(request["user"], pid, name)
+        if old:
+            (photos / old).unlink(missing_ok=True)
+        return web.json_response({"url": f"/photo/{name}"})
+
+    async def photo(request):
+        name = request.match_info["name"]
+        if not re.fullmatch(r"[0-9a-f]{32}\.(jpg|png|webp)", name) or not (photos / name).is_file():
+            raise web.HTTPNotFound()
+        kind = {"jpg": "jpeg"}.get(name[-3:], name.rsplit(".", 1)[1])
+        return web.Response(body=(photos / name).read_bytes(), content_type=f"image/{kind}")
+
+    async def docs(request):
+        u = request["user"]
+        items = sklad.docs(u, open_only=request.query.get("open") == "1")
+        for d in items:
+            d["actions"] = sklad.actions(u, d)
+        return web.json_response({"docs": items})
+
+    async def product_card(request):
+        return web.json_response(sklad.card(request["user"], request.query.get("id", "")))
+
+    async def product_save(request):
+        data = await body(request)
+        pid = as_int(data["id"], "Товар", 1) if data.get("id") else None
+        return web.json_response({"id": sklad.save_product(request["user"], data, pid)})
+
+    async def product_archive(request):
+        sklad.archive_product(request["user"], (await body(request))["id"])
+        return web.json_response({"ok": True})
+
+    async def cell(request):
+        data = await body(request)
+        sklad.set_cell(request["user"], data["product_id"], data["warehouse_id"], data.get("cell", ""))
+        return web.json_response({"ok": True})
+
+    async def doc_create(request):
+        return web.json_response(sklad.create_doc(request["user"], await body(request)))
+
+    async def doc_act(request):
+        data = await body(request)
+        return web.json_response(sklad.act(request["user"], data["id"], data["action"], data))
+
+    async def warehouse_save(request):
+        data = await body(request)
+        wid = as_int(data["id"], "Склад", 1) if data.get("id") else None
+        return web.json_response({"id": sklad.save_warehouse(request["user"], data.get("name", ""), wid)})
+
+    async def staff(request):
+        return web.json_response({"staff": sklad.staff(request["user"])})
+
+    async def staff_save(request):
+        data = await body(request)
+        sklad.set_staff(request["user"], as_int(data["id"], "Сотрудник", 1), data.get("active"), data.get("role"))
+        return web.json_response({"ok": True})
+
+    async def invite(request):
+        data = await body(request)
+        code = sklad.invite(request["user"], data.get("name", ""), data.get("role", ""))
+        link = f"https://t.me/{bot_name}?start=inv_{code}" if bot_name else ""
+        return web.json_response({"link": link, "code": code})
+
+    async def journal(request):
+        need(request["user"], 2)
+        return web.json_response({"events": sklad.db.q(
+            "SELECT e.at, e.text, e.doc_id, u.name user FROM events e LEFT JOIN users u ON u.id=e.user_id "
+            "ORDER BY e.id DESC LIMIT 200")})
+
+    async def file_link(request):
+        """Downloads do not carry the Mini App header, so they get a short lived one time address."""
+        data = await body(request)
+        u = request["user"]
+        kind = data.get("kind") if data.get("kind") in ("template", "backup") else "stock"
+        if kind == "backup":
+            need(u, 3)
+        token = sklad.make_token(u["id"], kind, 300)
+        return web.json_response({"url": f"/download?k={kind}&t={token}"})
+
+    async def download(request):
+        kind = request.query.get("k") if request.query.get("k") in ("template", "backup") else "stock"
+        user = sklad.check_token(request.query.get("t", ""), kind, consume=True)
+        if not user:
+            return simple_page("<h1>Ссылка не действует</h1><p>Нажмите «Скачать» ещё раз.</p>")
+        if kind == "backup":
+            need(user, 3)
+            copy = sklad.db.backup(Path(data_dir or ".") / "backups")
+            return web.Response(body=copy.read_bytes(), headers={
+                "Content-Disposition": f'attachment; filename="{copy.name}"', "Content-Type": "application/octet-stream"})
+        content = excel.template() if kind == "template" else excel.export_stock(sklad, user)
+        name = "shablon.xlsx" if kind == "template" else f"ostatki-{time.strftime('%Y-%m-%d')}.xlsx"
+        return web.Response(body=content, headers={
+            "Content-Disposition": f'attachment; filename="{name}"',
+            "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"})
+
+    async def import_file(request):
+        need(request["user"], 3)
+        form = await request.post()
+        upload = form.get("file")
+        if not isinstance(upload, web.FileField):
+            raise SkladError("Выберите файл Excel")
+        result = excel.import_products(sklad, request["user"], upload.file.read(), form.get("warehouse_id"))
+        return web.json_response(result)
+
+    app = web.Application(middlewares=[guard], client_max_size=6 * 1024 * 1024)
+    app.add_routes([
+        web.get("/", page("index.html", "text/html")),
+        web.get("/static/app.css", page("app.css", "text/css")),
+        web.get("/static/app.js", page("app.js", "application/javascript")),
+        web.get("/static/extra.js", page("extra.js", "application/javascript")),
+        web.get("/sw.js", page("sw.js", "application/javascript")), web.get("/photo/{name}", photo),
+        web.get("/api/money", money_get), web.post("/api/partner", partner_save), web.post("/api/payment", payment_add),
+        web.post("/api/payment/delete", payment_delete), web.get("/api/doc/money", doc_money_get),
+        web.post("/api/doc/money", doc_money_set), web.get("/api/report", report), web.post("/api/barcodes", barcodes),
+        web.post("/api/uzum/fbs", fbs), web.post("/api/photo", photo_upload),
+        web.get("/manifest.webmanifest", manifest), web.get("/icon.svg", icon), web.get("/health", health),
+        web.get("/login", login_page), web.post("/login", login), web.get("/download", download),
+        web.post("/api/logout", logout), web.get("/api/me", me), web.get("/api/dashboard", dashboard),
+        web.get("/api/stock", stock), web.get("/api/docs", docs), web.post("/api/docs", doc_create),
+        web.post("/api/doc/act", doc_act), web.get("/api/product", product_card),
+        web.post("/api/product", product_save), web.post("/api/product/archive", product_archive),
+        web.post("/api/cell", cell), web.post("/api/uzum", uzum_sync),
+        web.get("/api/returns", returns), web.post("/api/returns/accept", return_accept),
+        web.post("/api/returns/hide", return_hide), web.post("/api/warehouse", warehouse_save),
+        web.get("/api/staff", staff), web.post("/api/staff", staff_save), web.post("/api/invite", invite),
+        web.get("/api/journal", journal), web.post("/api/file", file_link), web.post("/api/import", import_file),
+    ])
+    return app

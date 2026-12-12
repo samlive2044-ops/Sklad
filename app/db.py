@@ -1,0 +1,132 @@
+"""SQLite storage. One process owns the database, every change goes through tx()."""
+from __future__ import annotations
+
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY, tg_id INTEGER UNIQUE, name TEXT NOT NULL,
+    role TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_at INTEGER);
+CREATE TABLE IF NOT EXISTS invites (
+    code TEXT PRIMARY KEY, name TEXT, role TEXT, expires INTEGER, used INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS tokens (      -- one time login links and browser sessions, hashed
+    hash TEXT PRIMARY KEY, kind TEXT, user_id INTEGER, expires INTEGER);
+CREATE TABLE IF NOT EXISTS warehouses (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS products (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, article TEXT DEFAULT '', barcode TEXT DEFAULT '',
+    category TEXT DEFAULT '', min_qty INTEGER DEFAULT 0, cost INTEGER DEFAULT 0,
+    archived INTEGER DEFAULT 0, created_at INTEGER);
+CREATE TABLE IF NOT EXISTS cells (
+    product_id INTEGER, warehouse_id INTEGER, cell TEXT, PRIMARY KEY (product_id, warehouse_id));
+CREATE TABLE IF NOT EXISTS uzum_skus (   -- last numbers reported by Uzum, never part of our own balance
+    sku_id INTEGER PRIMARY KEY, account TEXT, shop_id INTEGER, shop TEXT, title TEXT, fbo INTEGER, fbs INTEGER,
+    fbs_on INTEGER, dbs_on INTEGER, product_id INTEGER, updated_at INTEGER);
+CREATE TABLE IF NOT EXISTS uzum_returns (  -- return invoices reported by Uzum
+    id INTEGER PRIMARY KEY, account TEXT, shop TEXT, number TEXT, type TEXT, status TEXT, created TEXT,
+    paid_from TEXT, items TEXT, doc_id INTEGER, hidden INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS partners (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT, phone TEXT, note TEXT);
+CREATE TABLE IF NOT EXISTS payments (
+    id INTEGER PRIMARY KEY, partner_id INTEGER, direction TEXT, amount INTEGER, day TEXT, category TEXT, note TEXT,
+    created_by INTEGER, created_at INTEGER, deleted INTEGER DEFAULT 0, client_key TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS docs (
+    id INTEGER PRIMARY KEY, type TEXT, status TEXT, warehouse_id INTEGER, to_warehouse_id INTEGER,
+    party TEXT DEFAULT '', channel TEXT DEFAULT '', eta TEXT DEFAULT '', comment TEXT DEFAULT '',
+    created_by INTEGER, created_at INTEGER, updated_at INTEGER, updated_by INTEGER,
+    client_key TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS doc_lines (
+    id INTEGER PRIMARY KEY, doc_id INTEGER, product_id INTEGER,
+    qty INTEGER NOT NULL,        -- ordered / planned / counted
+    done_qty INTEGER,            -- received good; for counts: what the system showed at the time of counting
+    defect_qty INTEGER DEFAULT 0, bucket TEXT DEFAULT 'good');
+CREATE TABLE IF NOT EXISTS moves (       -- the only source of stock balances
+    id INTEGER PRIMARY KEY, doc_id INTEGER, product_id INTEGER, warehouse_id INTEGER,
+    bucket TEXT, qty INTEGER, created_at INTEGER, user_id INTEGER);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY, at INTEGER, user_id INTEGER, doc_id INTEGER, text TEXT);
+CREATE TABLE IF NOT EXISTS outbox (      -- group notifications waiting to be sent by the bot
+    id INTEGER PRIMARY KEY, at INTEGER, text TEXT, sent INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE INDEX IF NOT EXISTS moves_pw ON moves(product_id, warehouse_id);
+CREATE INDEX IF NOT EXISTS lines_doc ON doc_lines(doc_id);
+"""
+
+
+COLUMNS = {  # added after version 1: CREATE TABLE above does not change a table that already exists
+    "products": ["price INTEGER DEFAULT 0", "photo TEXT DEFAULT ''"],
+    "docs": ["partner_id INTEGER"],
+    "doc_lines": ["price INTEGER DEFAULT 0", "cost INTEGER DEFAULT 0"],
+    "uzum_skus": ["image TEXT DEFAULT ''", "barcode TEXT DEFAULT ''", "sku_title TEXT DEFAULT ''",
+                  "product_title TEXT DEFAULT ''", "listed INTEGER DEFAULT 0"],
+}
+
+
+class DB:
+    def __init__(self, path: str | Path):
+        self.path = str(path)
+        if self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self.conn.row_factory = sqlite3.Row
+        if self.path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.executescript(SCHEMA)
+        for table, columns in COLUMNS.items():
+            have = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            for column in columns:
+                if column.split()[0] not in have:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+        if not self.one("SELECT 1 FROM warehouses"):
+            self.run("INSERT INTO warehouses(name) VALUES (?)", "Основной склад")
+        self._depth = 0
+
+    def q(self, sql: str, *args) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+
+    def one(self, sql: str, *args) -> dict | None:
+        r = self.conn.execute(sql, args).fetchone()
+        return dict(r) if r else None
+
+    def run(self, sql: str, *args) -> int:
+        return self.conn.execute(sql, args).lastrowid
+
+    @contextmanager
+    def tx(self):
+        """All or nothing. Nested calls join the outer transaction."""
+        if self._depth:
+            yield
+            return
+        self.conn.execute("BEGIN IMMEDIATE")
+        self._depth = 1
+        try:
+            yield
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        finally:
+            self._depth = 0
+
+    def setting(self, key: str, default: str = "") -> str:
+        r = self.one("SELECT value FROM settings WHERE key=?", key)
+        return r["value"] if r else default
+
+    def set_setting(self, key: str, value) -> None:
+        self.run("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                 key, str(value))
+
+    def backup(self, folder: str | Path, keep: int = 14) -> Path:
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / f"sklad-{time.strftime('%Y-%m-%d')}.db"
+        out = sqlite3.connect(dest)
+        with out:
+            self.conn.backup(out)
+        out.close()
+        for old in sorted(folder.glob("sklad-*.db"))[:-keep]:
+            old.unlink()
+        return dest
