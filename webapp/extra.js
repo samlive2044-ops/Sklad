@@ -211,59 +211,125 @@ async function reportsPage() {
     out].filter(Boolean);
 }
 
-// ---------------------------------------------------------------- barcode labels (Code 128, set B)
-const BARS = ("212222 222122 222221 121223 121322 131222 122213 122312 132212 221213 221312 231212 112232 122132 122231 113222 123122 123221 " +
-  "223211 221132 221231 213212 223112 312131 311222 321122 321221 312212 322112 322211 212123 212321 232121 111323 131123 131321 112313 " +
-  "132113 132311 211313 231113 231311 112133 112331 132131 113123 113321 133121 313121 211331 231131 213113 213311 213131 311123 311321 " +
-  "331121 312113 312311 332111 314111 221411 431111 111224 111422 121124 121421 141122 141221 112214 112412 122114 122411 142112 142211 " +
-  "241211 221114 413111 241112 134111 111242 121142 121241 114212 124112 124211 411212 421112 421211 212141 214121 412121 111143 111341 " +
-  "131141 114113 114311 411113 411311 113141 114131 311141 411131 211412 211214 211232 2331112").split(" ");
-function code128(text) {
-  if (!/^[ -~]{1,40}$/.test(text)) return null;
-  const values = [104, ...[...text].map((c) => c.charCodeAt(0) - 32)];
-  values.push(values.reduce((sum, v, i) => sum + v * (i || 1), 0) % 103, 106);
-  return values.map((v) => BARS[v]).join("");
-}
-function barcodeSvg(text) {
-  const widths = code128(text);
-  if (!widths) return null;
-  const NS = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(NS, "svg");
-  let x = 10;
-  [...widths].forEach((w, i) => {
-    if (i % 2 === 0) {
-      const bar = document.createElementNS(NS, "rect");
-      for (const [k, v] of [["x", x], ["y", 0], ["width", w], ["height", 40]]) bar.setAttribute(k, v);
-      svg.append(bar);
-    }
-    x += Number(w);
-  });
-  svg.setAttribute("viewBox", `0 0 ${x + 10} 40`);
-  svg.setAttribute("preserveAspectRatio", "none");
+// ---------------------------------------------------------------- labels, like in the Uzum cabinet
+// thermal rolls print one label per page; sheet sizes are laid out on A4 in cols x rows
+const LABEL_SIZES = {
+  "43x25": { w: 43, h: 25 }, "30x20": { w: 30, h: 20 }, "58x40": { w: 58, h: 40 },
+  "a4-70x37": { w: 70, h: 37, cols: 3, rows: 8 }, "a4-48x25": { w: 48.5, h: 25.4, cols: 4, rows: 11 },
+  "a4-38x21": { w: 38, h: 21.2, cols: 5, rows: 13 } };
+const sizeName = (s) => `${s.w} × ${s.h} мм`;
+const sticker = { shop: "", q: "", size: LABEL_SIZES[stored("sklad-label-size", "")] ? stored("sklad-label-size", "") : "43x25", qty: new Map(), batch: stored("sklad-labels", null) };
+
+function keepBatch(batch) { sticker.batch = batch; store("sklad-labels", batch); }
+function qrSvg(rows) {
+  const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg"), path = document.createElementNS(ns, "path");
+  svg.setAttribute("viewBox", `0 0 ${rows.length} ${rows.length}`);
+  svg.setAttribute("shape-rendering", "crispEdges");
+  path.setAttribute("d", rows.map((row, y) => [...row].map((dot, x) => dot === "1" ? `M${x} ${y}h1v1h-1z` : "").join("")).join(""));
+  svg.append(path);
   return svg;
 }
-function labelsForm() {
-  const rows = state.rows.map((r) => ({ row: r, n: h("input", { type: "number", min: "0", max: "500", inputmode: "numeric", placeholder: "0", "aria-label": "Сколько этикеток: " + r.name }) }));
-  openDialog("Печать этикеток",
-    h("p", { class: "sub" }, "Укажите, сколько этикеток напечатать. Печатать удобнее с компьютера."),
-    atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: async () => {
-      try { const r = await api("/api/barcodes", {}); toast("Присвоено штрихкодов: " + r.made); await refresh(); labelsForm(); }
-      catch (e) { toast(e.message); }
-    } }, "Дать штрихкод товарам без него") : null,
-    ...rows.map((i) => h("div", { class: "line pair" }, h("div", null, i.row.name, h("span", { class: "sub" }, i.row.barcode || "без штрихкода")), i.n)),
-    submit("Печатать", async () => {
-      const labels = [];
-      for (const { row, n } of rows) {
-        const count = Math.min(Number(n.value) || 0, 500);
-        if (count && !code128(row.barcode)) throw new Error("Нет подходящего штрихкода: " + row.name);
-        for (let i = 0; i < count; i++) labels.push(h("div", { class: "label" }, h("div", null, row.name), barcodeSvg(row.barcode),
-          h("div", null, [row.barcode, row.article].filter(Boolean).join(" · "))));
-      }
-      if (!labels.length) throw new Error("Укажите количество хотя бы у одного товара");
-      $("#print").replaceChildren(...labels);
-      closeDialog();
-      window.print();
+// SKU name on the left, QR in the middle, the number on the right with its last five digits large
+function uzumLabel(item, size) {
+  const k = Math.min(size.w / 43, size.h / 25); // everything is drawn for 43 x 25 and scaled from it
+  const style = `--k:${k.toFixed(3)};width:${size.w}mm;height:${size.cols ? size.h : size.h - 0.4}mm`;
+  return h("div", { class: "sticker", style }, h("div", { class: "side" }, item.code), qrSvg(item.qr),
+    h("div", { class: "side" }, item.barcode.slice(0, -5), h("b", null, item.barcode.slice(-5))));
+}
+function labelPages(chosen, key) {
+  const size = LABEL_SIZES[key];
+  const labels = chosen.flatMap(([item, count]) => Array.from({ length: count }, () => uzumLabel(item, size)));
+  if (!size.cols) return [h("style", null, `@page{size:${size.w}mm ${size.h}mm;margin:0}`), ...labels];
+  const top = Math.max((297 - size.rows * size.h) / 2, 0), left = Math.max((210 - size.cols * size.w) / 2, 0);
+  const sheet = `padding:${top}mm 0 0 ${left}mm;grid-template-columns:repeat(${size.cols},${size.w}mm);grid-auto-rows:${size.h}mm`;
+  const each = size.cols * size.rows;
+  return [h("style", null, "@page{size:A4;margin:0}"), ...Array.from({ length: Math.ceil(labels.length / each) },
+    (_, n) => h("div", { class: "sheet", style: sheet }, ...labels.slice(n * each, (n + 1) * each)))];
+}
+
+function printLabels(chosen) {
+  const batch = sticker.batch || { key: uid(), lines: {} };
+  for (const [item, count] of chosen) {
+    const before = batch.lines[item.product_id];
+    const name = [pick(item.name, item.name_uz), pick(item.variant, item.variant_uz)].filter(Boolean).join(" · ");
+    batch.lines[item.product_id] = { name: before?.name || name, qty: (before?.qty || 0) + count };
+  }
+  keepBatch(batch);
+  sticker.qty.clear();
+  $("#print").replaceChildren(...labelPages(chosen, sticker.size));
+  window.print();
+  render();
+}
+
+function stickDialog() {
+  const batch = sticker.batch;
+  const warehouses = state.me.warehouses.map((w) => [String(w.id), w.name]);
+  const wh = select(warehouses, state.warehouse || warehouses[0][0]);
+  const inputs = Object.entries(batch.lines).map(([id, line]) => ({ id: Number(id), line,
+    input: h("input", { type: "number", min: "0", inputmode: "numeric", value: line.qty, "aria-label": "Наклеено: " + line.name }) }));
+  openDialog("Сколько наклеили?",
+    h("p", { class: "sub" }, "Напишите, сколько наклеили на самом деле. Эти штуки добавятся в «Мой склад»."),
+    h("p", { class: "sub" }, "Если эта партия уже есть в «Заданиях» как товар в пути, примите её там, иначе она посчитается дважды."),
+    warehouses.length > 1 ? field("На какой склад", wh) : null,
+    ...inputs.map((i) => h("div", { class: "line pair" }, h("div", null, i.line.name, h("span", { class: "sub" }, `напечатано ${i.line.qty}`)), i.input)),
+    submit("Принять на склад", async () => {
+      await api("/api/labels/receive", { warehouse_id: wh.value, client_key: batch.key,
+        lines: inputs.map((i) => ({ product_id: i.id, qty: i.input.value || 0 })) });
+      keepBatch(null); closeDialog(); toast("Товар принят на склад"); refresh();
     }));
+}
+
+async function labelsPage() {
+  const { items } = await api("/api/labels");
+  const shops = [...new Set(items.map((i) => i.shop).filter(Boolean))].sort();
+  if (sticker.shop && !shops.includes(sticker.shop)) sticker.shop = "";
+  const list = h("div", { class: "card labels" }), summary = h("b");
+  const chosen = () => items.filter((i) => i.qr)
+    .map((i) => [i, Math.min(Math.max(Math.floor(Number(sticker.qty.get(i.key)) || 0), 0), 3000)]).filter(([, n]) => n);
+  const count = () => {
+    const now = chosen();
+    summary.textContent = `Выбрано: ${now.length}, этикеток: ${now.reduce((sum, [, n]) => sum + n, 0)}`;
+  };
+  const draw = () => {
+    const q = sticker.q.trim().toLowerCase();
+    const rows = items.filter((i) => (!sticker.shop || i.shop === sticker.shop) &&
+      (!q || [i.name, i.name_uz, i.variant, i.variant_uz, i.code, i.barcode].some((v) => v.toLowerCase().includes(q))));
+    list.replaceChildren(...rows.slice(0, 300).map((i) => h("div", { class: "lrow" }, thumb(i.image, i.name, "thumb"),
+      h("div", null, pick(i.name, i.name_uz), h("span", { class: "sub" }, [pick(i.variant, i.variant_uz), sticker.shop ? "" : i.shop].filter(Boolean).join(" · "))),
+      h("div", { class: "lcode" }, i.barcode || "без штрихкода", h("span", { class: "sub" }, i.code)),
+      h("input", { type: "number", min: "0", max: "3000", inputmode: "numeric", placeholder: "0", value: sticker.qty.get(i.key) || "",
+        disabled: i.qr ? null : "", "aria-label": "Сколько этикеток: " + i.name,
+        oninput: (e) => { sticker.qty.set(i.key, e.target.value); count(); } }))),
+      ...(rows.length ? [] : [h("div", { class: "empty" }, "Ничего не найдено.")]),
+      ...(rows.length > 300 ? [h("div", { class: "empty" }, "Показаны первые 300: уточните поиск.")] : []));
+  };
+  const shop = select([["", "Все магазины"], ...shops.map((s) => [s, s])], sticker.shop, () => { sticker.shop = shop.value; draw(); });
+  const search = h("input", { type: "search", value: sticker.q, placeholder: "Название, SKU или штрихкод", "aria-label": "Найти товар",
+    oninput: (e) => { sticker.q = e.target.value; draw(); } });
+  const sizes = (sheet) => Object.entries(LABEL_SIZES).filter(([, s]) => Boolean(s.cols) === sheet)
+    .map(([key, s]) => h("option", { value: key }, sizeName(s)));
+  const size = h("select", { "aria-label": "Размер этикетки", onchange: () => { sticker.size = size.value; store("sklad-label-size", size.value); } },
+    h("optgroup", { label: tr("Термопринтер") }, ...sizes(false)),
+    h("optgroup", { label: tr("Обычный принтер, лист A4") }, ...sizes(true)));
+  size.value = sticker.size;
+  const waiting = sticker.batch ? Object.values(sticker.batch.lines).reduce((sum, l) => sum + l.qty, 0) : 0;
+  draw(); count();
+  return [h("div", { class: "head" }, h("h1", null, "Этикетки"),
+      atLeast("senior") && items.some((i) => !i.barcode) ? h("button", { class: "btn", type: "button", onclick: async () => {
+        try { const r = await api("/api/barcodes", {}); toast("Присвоено штрихкодов: " + r.made); await refresh(); }
+        catch (e) { toast(e.message); }
+      } }, "Дать штрихкод товарам без него") : null),
+    waiting ? h("div", { class: "card" }, h("b", null, `Напечатано и ещё не записано на склад: ${waiting} шт`), h("div", { class: "actions" },
+      h("button", { class: "btn primary", type: "button", onclick: stickDialog }, "Записать наклеенное"),
+      h("button", { class: "btn", type: "button", onclick: () => { if (confirm("Убрать напечатанное из списка без записи на склад?")) { keepBatch(null); render(); } } }, "Убрать"))) : null,
+    h("div", { class: "filters" }, search, shop),
+    list,
+    h("div", { class: "card printbar" }, summary, size, h("button", { class: "btn primary", type: "button", onclick: () => {
+      const now = chosen();
+      if (!now.length) return toast("Укажите количество хотя бы у одного товара");
+      if (now.reduce((sum, [, n]) => sum + n, 0) > 3000) return toast("Не больше 3000 этикеток за один раз");
+      printLabels(now);
+    } }, "Печатать"))];
 }
 
 // ---------------------------------------------------------------- product photo and Uzum FBS

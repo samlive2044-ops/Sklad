@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS uzum_skus (   -- last numbers reported by Uzum, never
 CREATE TABLE IF NOT EXISTS uzum_returns (  -- return invoices reported by Uzum
     id INTEGER PRIMARY KEY, account TEXT, shop TEXT, number TEXT, type TEXT, status TEXT, created TEXT,
     paid_from TEXT, items TEXT, doc_id INTEGER, hidden INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS card_names (  -- names of Uzum cards typed by the team
+    grp TEXT PRIMARY KEY, ru TEXT DEFAULT '', uz TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS uzum_accounts (   -- cabinets added inside the program
     name TEXT PRIMARY KEY, token TEXT NOT NULL, added_at INTEGER);
 CREATE TABLE IF NOT EXISTS partners (
@@ -65,8 +67,10 @@ COLUMNS = {  # added after version 1: CREATE TABLE above does not change a table
     "uzum_skus": ["image TEXT DEFAULT ''", "barcode TEXT DEFAULT ''", "sku_title TEXT DEFAULT ''",
                   "product_title TEXT DEFAULT ''", "listed INTEGER DEFAULT 0",
                   "uz_product INTEGER", "uz_sku TEXT DEFAULT ''", "sold30 INTEGER",
-                  "uz_title TEXT DEFAULT ''", "variant TEXT DEFAULT ''"],
+                  "uz_title TEXT DEFAULT ''", "variant TEXT DEFAULT ''",
+                  "uz_title_uz TEXT DEFAULT ''", "variant_uz TEXT DEFAULT ''"],
     "uzum_returns": ["work TEXT DEFAULT ''"],
+    "users": ["lang TEXT DEFAULT ''"],
 }
 
 

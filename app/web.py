@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import segno
 from aiohttp import web
 from aiogram.utils.web_app import safe_parse_webapp_init_data
 
@@ -24,6 +25,11 @@ SESSION_TTL = 365 * 86400
 CSP = ("default-src 'self'; script-src 'self' https://telegram.org https://unpkg.com; style-src 'self' 'unsafe-inline'; "
        "img-src 'self' data: blob: https://*.uzum.uz; media-src 'self' blob:; connect-src 'self' https://telegram.org; "
        "frame-ancestors 'self' https://web.telegram.org; base-uri 'none'; form-action 'self'")
+
+
+def qr_rows(code: str) -> list[str]:
+    matrix = segno.make(code, error="l", micro=False, boost_error=False).matrix
+    return ["".join("1" if dot else "0" for dot in row) for row in matrix]
 
 
 def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name: str = "", uzum=None, data_dir=None) -> web.Application:
@@ -173,7 +179,20 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         return web.json_response({
             "user": {"id": u["id"], "name": u["name"], "role": u["role"], "role_name": ROLE_NAMES[u["role"]]},
             "warehouses": sklad.warehouses(), "types": TYPES, "statuses": STATUS_NAMES, "channels": CHANNELS,
-            "today": today(), "bot": bot_name, "uzum": bool(uzum and uzum.enabled)})
+            "today": today(), "lang": u.get("lang") or "", "bot": bot_name, "uzum": bool(uzum and uzum.enabled)})
+
+    async def language(request):
+        sklad.set_lang(request["user"], (await body(request)).get("lang"))
+        return web.json_response({"ok": True})
+
+    async def card_name(request):
+        data = await body(request)
+        sklad.card_name(request["user"], data.get("group"), data.get("ru"), data.get("uz"))
+        return web.json_response({"ok": True})
+
+    async def dictionary(_):
+        return web.Response(text="window.UZ = " + (STATIC / "uz.json").read_text(encoding="utf-8") + ";",
+                            content_type="application/javascript", charset="utf-8")
 
     async def dashboard(request):
         return web.json_response(sklad.dashboard(request["user"]))
@@ -240,6 +259,16 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         if kind == "movement":
             return web.json_response(money.movement(u, q.get("from", ""), q.get("to", "")))
         return web.json_response(money.purchase(u, q.get("days") or 45))
+
+    async def labels(request):
+        items = sklad.labels(request["user"])
+        for item in items:  # the same content as in Uzum's own label: the barcode number and nothing else
+            item["qr"] = qr_rows(item["barcode"]) if item["barcode"] else None
+        return web.json_response({"items": items})
+
+    async def labels_receive(request):
+        doc = sklad.receive_labels(request["user"], await body(request))
+        return web.json_response({"id": doc["id"]})
 
     async def barcodes(request):
         return web.json_response({"made": sklad.make_barcodes(request["user"])})
@@ -377,10 +406,13 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         web.get("/static/app.css", page("app.css", "text/css")),
         web.get("/static/app.js", page("app.js", "application/javascript")),
         web.get("/static/extra.js", page("extra.js", "application/javascript")),
+        web.get("/static/i18n.js", page("i18n.js", "application/javascript")), web.get("/static/uz.js", dictionary),
+        web.post("/api/lang", language), web.post("/api/card-name", card_name),
         web.get("/sw.js", page("sw.js", "application/javascript")), web.get("/photo/{name}", photo),
         web.get("/api/money", money_get), web.post("/api/partner", partner_save), web.post("/api/payment", payment_add),
         web.post("/api/payment/delete", payment_delete), web.get("/api/doc/money", doc_money_get),
         web.post("/api/doc/money", doc_money_set), web.get("/api/report", report), web.post("/api/barcodes", barcodes),
+        web.get("/api/labels", labels), web.post("/api/labels/receive", labels_receive),
         web.post("/api/uzum/fbs", fbs), web.post("/api/photo", photo_upload),
         web.get("/manifest.webmanifest", manifest), web.get("/icon.svg", icon), web.get("/health", health),
         web.get("/login", login_page), web.post("/login", login), web.get("/download", download),

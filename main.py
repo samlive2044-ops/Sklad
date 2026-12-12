@@ -17,7 +17,7 @@ from aiohttp import web
 from app.core import Sklad
 from app.db import DB
 
-VERSION = "2.3"
+VERSION = "2.6"
 ROOT = Path(__file__).resolve().parent
 log = logging.getLogger("sklad")
 
@@ -70,7 +70,7 @@ async def run():
     owner = sklad.ensure_owner(owner_id)
     log.info("VERSION %s, database %s", VERSION, data_dir / "sklad.db")
 
-    from app.bot import background, build_bot, set_menu_button
+    from app.bot import background, build_bot, clear_commands, set_menu_button
     from app.uzum import UzumSync, parse_accounts
     from app.web import build_app
 
@@ -100,6 +100,7 @@ async def run():
     try:
         if dp:
             await set_menu_button(bot, public_url)
+            await clear_commands(bot)
             await bot.delete_webhook()
             await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
         else:

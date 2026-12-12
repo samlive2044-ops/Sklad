@@ -6,6 +6,7 @@ FBS/DBS = one shared quantity of goods in the seller's own warehouse (/v3/fbs/sk
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import json
 import logging
 
@@ -34,10 +35,16 @@ def parse_accounts(text: str) -> list[tuple[str, str]]:
     return accounts
 
 
+LANGUAGE: ContextVar[str] = ContextVar("uzum_language", default="")
+
+
 async def get(session: aiohttp.ClientSession, token: str, path: str, params: dict | None = None):
+    headers = {"Authorization": token}
+    if LANGUAGE.get():
+        headers["Accept-Language"] = LANGUAGE.get()
     for attempt in range(4):
         try:
-            async with session.get(BASE + path, params=params, headers={"Authorization": token}) as r:
+            async with session.get(BASE + path, params=params, headers=headers) as r:
                 if r.status == 429 or r.status >= 500:
                     await asyncio.sleep(3 * (attempt + 1))
                     continue
@@ -79,6 +86,24 @@ def unwrap(data, key: str):
     return data
 
 
+async def shop_products(session, token: str, shop_id, language: str) -> list[dict]:
+    """All products of one shop, with names in the asked language if Uzum has them."""
+    mark = LANGUAGE.set(language)
+    try:
+        out: list[dict] = []
+        for page in range(200):
+            data = unwrap(await get(session, token, f"/v1/product/shop/{shop_id}",
+                                    {"size": 100, "page": page, "filter": "ALL", "sortBy": "DEFAULT", "order": "ASC"}),
+                          "productList") or {}
+            products = data.get("productList") or []
+            out += products
+            if not products or len(out) >= (data.get("totalProductsAmount") or 0):
+                break
+        return out
+    finally:
+        LANGUAGE.reset(mark)
+
+
 async def fetch_account(session, token: str) -> list[dict]:
     """All SKUs of all shops of one account."""
     shops = await get(session, token, "/v1/shops")
@@ -99,12 +124,15 @@ async def fetch_account(session, token: str) -> list[dict]:
 
     rows = []
     for shop in shops or []:
-        seen = 0
-        for page in range(200):
-            data = unwrap(await get(session, token, f"/v1/product/shop/{shop['id']}",
-                                    {"size": 100, "page": page, "filter": "ALL", "sortBy": "DEFAULT", "order": "ASC"}),
-                          "productList") or {}
-            products = data.get("productList") or []
+        products = await shop_products(session, token, shop["id"], "ru-RU")
+        uzbek = {}
+        try:
+            for product in await shop_products(session, token, shop["id"], "uz-UZ"):
+                for sku in product.get("skuList") or []:
+                    uzbek[sku.get("skuId")] = (clean(product.get("title"), 120), clean(sku.get("characteristics"), 80))
+        except UzumError as e:  # the stocks matter more than the second language
+            log.warning("names in Uzbek not loaded: %s", e)
+        if products:
             for product in products:
                 for sku in product.get("skuList") or []:
                     if sku.get("skuId") is None:
@@ -124,12 +152,11 @@ async def fetch_account(session, token: str) -> list[dict]:
                         "image": picture(sku.get("previewImage") or product.get("image")),
                         "uz_product": product.get("productId"), "uz_sku": str(sku.get("skuTitle") or ""),
                         "uz_title": clean(product.get("title"), 120), "variant": clean(sku.get("characteristics"), 80),
+                        "uz_title_uz": uzbek.get(sku["skuId"], ("", ""))[0],
+                        "variant_uz": uzbek.get(sku["skuId"], ("", ""))[1],
                         "listed": int("amount" in stock), "sku_title": str(stock.get("skuTitle") or ""),
                         "product_title": str(stock.get("productTitle") or ""),
                     })
-            seen += len(products)
-            if not products or seen >= (data.get("totalProductsAmount") or 0):
-                break
     return rows
 
 
@@ -300,6 +327,8 @@ def apply(sklad: Sklad, account: str, rows: list[dict]) -> dict:
                 created += new
             if before and before["fbo"] > 0 and row["fbo"] == 0:
                 gone.append(row["title"])
+            if pid and before and before["title"] != row["title"]:
+                db.run("UPDATE products SET name=? WHERE id=? AND name=?", row["title"], pid, before["title"])
             if pid and row["cost"]:
                 db.run("UPDATE products SET cost=? WHERE id=? AND cost=0", row["cost"], pid)
             db.run("INSERT OR REPLACE INTO uzum_skus(sku_id,account,shop_id,shop,title,fbo,fbs,fbs_on,dbs_on,product_id,"
@@ -311,8 +340,9 @@ def apply(sklad: Sklad, account: str, rows: list[dict]) -> dict:
                    "uz_sku=?, sold30=? WHERE sku_id=?", picture(image), row["barcode"], row.get("sku_title", ""),
                    row.get("product_title", ""), row.get("listed", 0), row.get("uz_product"), row.get("uz_sku", ""),
                    (before or {}).get("sold30"), row["sku_id"])
-            db.run("UPDATE uzum_skus SET uz_title=?, variant=? WHERE sku_id=?", row.get("uz_title", ""),
-                   row.get("variant", ""), row["sku_id"])
+            db.run("UPDATE uzum_skus SET uz_title=?, variant=?, uz_title_uz=?, variant_uz=? WHERE sku_id=?",
+                   row.get("uz_title", ""), row.get("variant", ""), row.get("uz_title_uz", ""),
+                   row.get("variant_uz", ""), row["sku_id"])
         for sku_id in old:  # no longer listed in this account
             db.run("DELETE FROM uzum_skus WHERE sku_id=?", sku_id)
         if gone:

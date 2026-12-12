@@ -161,6 +161,30 @@ function thumb(src, name, cls = "") {
   if (!src) return noPicture(name, cls);
   return h("img", { class: cls, src, alt: "", loading: "lazy", onerror: (e) => e.target.replaceWith(noPicture(name, cls)) });
 }
+// Names that exist in two languages
+const pick = (ru, uzbek) => LANG === "uz" ? uzbek || ru || "" : ru || uzbek || "";
+const matches = (r, q) => [r.name, r.article, r.barcode, r.cell, r.card, r.card_uz, r.variant, r.variant_uz]
+  .some((v) => String(v || "").toLowerCase().includes(q));
+async function switchLang() {
+  const next = LANG === "uz" ? "ru" : "uz";
+  try { localStorage.setItem("sklad-lang", next); } catch { return toast("Браузер не даёт сохранить выбор языка"); }
+  try { await api("/api/lang", { lang: next }); } catch { /* the site still switches */ }
+  location.reload();
+}
+const langButton = (cls) => h("button", { class: cls || null, type: "button", onclick: switchLang,
+  "aria-label": LANG === "uz" ? "Русский язык" : "O‘zbek tili" }, LANG === "uz" ? "🌐 RU" : "🌐 UZ");
+function helpForm() {
+  openDialog("Как пользоваться складом", h("ol", null, [
+    "Найти товар: раздел «Остатки» → напишите часть названия или нажмите «Найти по штрихкоду».",
+    "Карточка товара: внутри все цвета и размеры (SKU) с количеством у вас и на Uzum.",
+    "Привезли товар: нажмите «➕ Приход», выберите карточку, впишите количество, «Сохранить».",
+    "Отдаёте товар: нажмите «📤 Отгрузка», выберите товар, «Сохранить». Потом в «Заданиях» нажмите «Отправить».",
+    "Вернули товар: «Возвраты» → «Принять на склад», посчитайте годные и брак.",
+    "Посчитали полку: «Другие операции» → «Пересчёт».",
+    "Ошиблись: скажите владельцу, он отменит операцию в «Истории».",
+  ].map((text) => h("li", null, text))));
+}
+
 const shopNames = () => [...new Set(state.rows.flatMap((r) => r.shops || []))].sort();
 function stockTag(r) {
   if (r.good > 0) return r.low ? h("span", { class: "tag amber" }, "мало") : null;
@@ -181,7 +205,7 @@ function filtered() {
   return state.rows
     .filter((r) => test[state.status](r) && (!state.category || r.category === state.category) &&
       (!state.shop || (r.shops || []).includes(state.shop)) &&
-      (!q || r.name.toLowerCase().includes(q) || r.article.toLowerCase().includes(q) || r.barcode.includes(q) || r.cell.toLowerCase().includes(q)))
+      (!q || matches(r, q)))
     .sort((a, b) => {
       const x = a[state.sort], y = b[state.sort];
       if (x === y) return a.name.localeCompare(b.name, "ru");
@@ -228,13 +252,15 @@ function grouped(rows) {
   for (const r of rows) (map.get(r.group) || map.set(r.group, []).get(r.group)).push(r);
   return [...map.entries()].map(([id, items]) => {
     const sum = (k) => items.reduce((s, r) => s + (r[k] || 0), 0);
-    return { id, items, name: items.find((r) => r.card)?.card || commonName(items.map((r) => r.name)),
+    const titled = items.find((r) => r.card || r.card_uz);
+    return { id, items, name: (titled && pick(titled.card, titled.card_uz)) || commonName(items.map((r) => r.name)),
       image: items.find((r) => r.image)?.image, good: sum("good"), fbo: sum("fbo"), fbs: sum("fbs"), sold: sum("sold"),
       inbound: sum("inbound"), uzum: items.some((r) => r.on_uzum) };
   });
 }
 function skuName(r, group) {
-  if (r.variant) return r.variant;
+  const variant = pick(r.variant, r.variant_uz);
+  if (variant) return LANG === "ru" ? ruVariant(variant) : variant;
   const prefix = commonName(group.items.map((x) => x.name)) + "-";
   return group.items.length > 1 && r.name.startsWith(prefix) ? r.name.slice(prefix.length) : r.name;
 }
@@ -283,6 +309,7 @@ async function cardDialog(id) {
   openDialog(group.name,
     h("p", { class: "sub" }, `SKU: ${group.items.length}. Нажмите на название SKU, чтобы открыть его подробно.` +
       (edit ? " Чтобы исправить или убрать количество на вашем складе, впишите новое число (0 убирает всё) и сохраните." : "")),
+    atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: () => renameForm(group) }, "✏️ Изменить название") : null,
     warehouses.length > 1 ? field("Склад", wh) : null, body,
     edit ? submit("Сохранить мои остатки", async () => {
       const changed = inputs.filter((i) => i.input.value !== "" && Number(i.input.value) !== i.was);
@@ -292,6 +319,16 @@ async function cardDialog(id) {
       closeDialog(); toast("Остатки изменены"); refresh();
     }) : null);
   await draw();
+}
+function renameForm(group) {
+  const first = group.items.find((r) => r.card || r.card_uz) || {};
+  const ru = h("input", { value: first.card || "", maxlength: "120" }), uzbek = h("input", { value: first.card_uz || "", maxlength: "120" });
+  openDialog("Название карточки", field("По-русски", ru), field("По-узбекски", uzbek),
+    h("p", { class: "sub" }, "Пустое поле вернёт название из Uzum."),
+    submit("Сохранить", async () => {
+      await api("/api/card-name", { group: group.id, ru: ru.value, uz: uzbek.value });
+      toast("Название сохранено"); await refresh(); cardDialog(group.id);
+    }));
 }
 function drawTable() { const box = $("#list"); if (box) box.replaceChildren(state.view === "cards" ? stockCards() : stockTable()); }
 
@@ -333,8 +370,14 @@ function stockPage() {
   const host = h("div");
   return [
     h("div", { class: "head" }, h("h1", null, "Остатки"), h("div", { class: "actions" },
-      atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: () => productForm() }, "Новый товар вручную") : null,
-      h("button", { class: "btn primary", type: "button", onclick: () => newDoc() }, "Приход / расход"))),
+      h("button", { class: "btn", type: "button", onclick: helpForm }, "❓ Как пользоваться"),
+      atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: () => productForm() }, "Новый товар вручную") : null)),
+    h("div", { class: "quick" },
+      atLeast("senior") ? h("button", { class: "btn primary", type: "button", onclick: () => newDoc("arrive") }, "➕ Приход") : null,
+      h("button", { class: "btn primary", type: "button", onclick: () => newDoc("ship") }, "📤 Отгрузка"),
+      h("button", { class: "btn", type: "button", onclick: () => newDoc("return") }, "↩️ Возврат"),
+      h("button", { class: "btn", type: "button", onclick: () => go("labels") }, "🏷 Этикетки"),
+      h("button", { class: "btn", type: "button", onclick: () => newDoc() }, "Другие операции")),
     h("div", { class: "kpis" },
       kpi("SKU", d.products, "all"), kpi("На моих складах", d.good, "all"), kpi("В пути к нам", d.inbound, "inbound"),
       kpi("Заканчиваются", d.low, "low", true), kpi("Открытые задания", d.tasks, "tasks"),
@@ -343,7 +386,7 @@ function stockPage() {
       d.value !== undefined ? kpi("Товара на сумму", d.value, "all") : null),
     uzumLine(),
     state.rows.length && !d.good ? h("div", { class: "card" }, h("b", null, "Ваш склад пока пустой"),
-      h("p", { class: "sub" }, "Поэтому «Мой склад» везде 0. То, что лежит на складе Uzum, показано отдельно. Чтобы внести товар, который лежит у вас: «Приход / расход» → «Пересчёт: внести, что лежит сейчас».")) : null,
+      h("p", { class: "sub" }, "Поэтому «Мой склад» везде 0. То, что лежит на складе Uzum, показано отдельно. Чтобы внести товар, который лежит у вас: «Другие операции» → «Пересчёт: внести, что лежит сейчас».")) : null,
     h("div", { class: "filters" }, search, shop, wh, status, category, state.view === "cards" ? sorting : null,
       h("button", { class: "btn", type: "button", title: "Наведите камеру на штрихкод товара, и он найдётся сам",
         onclick: () => scan(host, (code) => { state.q = code; search.value = code; drawTable(); }) }, "📷 Найти по штрихкоду")),
@@ -457,7 +500,7 @@ function newDoc(choice) {
   function drawGrid() {
     const q = search.value.trim().toLowerCase();
     const found = state.rows.filter((r) => (!shop.value || (r.shops || []).includes(shop.value)) &&
-      (!q || r.name.toLowerCase().includes(q) || r.article.toLowerCase().includes(q) || r.barcode.includes(q)));
+      (!q || matches(r, q)));
     const groups = grouped(found);
     if (taking) groups.sort((a, b) => b.items.some((r) => r.available > 0) - a.items.some((r) => r.available > 0));
     const current = opened && grouped(state.rows.filter((r) => r.group === opened))[0];
@@ -687,7 +730,7 @@ async function morePage() {
   blocks.push(h("div", { class: "card" }, h("b", null, "Разделы и печать"), h("div", { class: "actions" },
     atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => go("money") }, "Деньги") : null,
     atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: () => go("reports") }, "Отчёты") : null,
-    h("button", { class: "btn", type: "button", onclick: labelsForm }, "Этикетки"),
+    h("button", { class: "btn", type: "button", onclick: () => go("labels") }, "Этикетки"),
     atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => download("backup") }, "Скачать копию базы") : null)));
   if (atLeast("owner")) blocks.push(await cabinetsBlock());
   blocks.push(h("div", { class: "card" }, h("b", null, "Excel"), h("div", { class: "actions" },
@@ -757,14 +800,15 @@ function importForm() {
 }
 
 // ---------------------------------------------------------------- pages
-const PAGES = [["stock", "Остатки"], ["tasks", "Задания"], ["returns", "Возвраты"], ["history", "История"],
+const PAGES = [["stock", "Остатки"], ["tasks", "Задания"], ["returns", "Возвраты"], ["labels", "Этикетки", null, true], ["history", "История"],
   ["money", "Деньги", "owner"], ["reports", "Отчёты", "senior"], ["more", "Ещё"]];
 function drawNav() {
   $("#nav").replaceChildren(h("b", null, "Склад"), h("small", null, state.me.user.name),
-    ...PAGES.filter((p) => !p[2] || atLeast(p[2])).map(([id, label, only]) => h("button", { type: "button", class: only ? "desktop" : null,
+    ...PAGES.filter((p) => !p[2] || atLeast(p[2])).map(([id, label, only, wide]) => h("button", { type: "button", class: only || wide ? "desktop" : null,
       "aria-current": state.page === id ? "page" : null, onclick: () => go(id) },
       label, id === "tasks" && state.dash.tasks ? h("span", { class: "count" }, state.dash.tasks) : null,
-      id === "returns" && state.returns.waiting.length ? h("span", { class: "count" }, state.returns.waiting.length) : null)));
+      id === "returns" && state.returns.waiting.length ? h("span", { class: "count" }, state.returns.waiting.length) : null)),
+    langButton("lang"));
 }
 let drawing = 0;
 async function render() {
@@ -775,6 +819,7 @@ async function render() {
     if (state.page === "stock") content = stockPage();
     else if (state.page === "tasks") content = docsPage("Задания", state.docs.filter((d) => ["planned", "transit", "sent", "pending"].includes(d.status)), "Открытых заданий нет.", true);
     else if (state.page === "returns") content = returnsPage();
+    else if (state.page === "labels") content = await labelsPage();
     else if (state.page === "money") content = await moneyPage();
     else if (state.page === "reports") content = await reportsPage();
     else if (state.page === "history") content = docsPage("История", state.docs, "Операций ещё не было. Приход и расход записываются в разделе «Остатки».", false);
@@ -787,7 +832,9 @@ async function refresh() {
     const [stock, dash, docs, returns] = await Promise.all([api("/api/stock" + (state.warehouse ? "?warehouse=" + state.warehouse : "")),
       api("/api/dashboard"), api("/api/docs"), api("/api/returns")]);
     state.returns = returns;
-    state.rows = stock.rows; state.uzum = stock.uzum; state.dash = dash; state.docs = docs.docs;
+    state.rows = LANG === "uz" ? stock.rows.map((r) => r.card_uz && r.variant_uz
+      ? { ...r, name: `${r.card_uz} - ${r.variant_uz}` } : r) : stock.rows;
+    state.uzum = stock.uzum; state.dash = dash; state.docs = docs.docs;
   } catch (e) {
     if (e.status === 401) return gate(e.message);
     return toast(e.message);
@@ -795,12 +842,21 @@ async function refresh() {
   await render();
 }
 function go(page) { state.page = page; window.scrollTo(0, 0); render(); }
-async function loadMe() { state.me = await api("/api/me"); }
+async function loadMe() {
+  state.me = await api("/api/me");
+  // the language chosen in the bot is used when this device has not chosen one yet
+  try {
+    if (state.me.lang && !localStorage.getItem("sklad-lang")) {
+      localStorage.setItem("sklad-lang", state.me.lang);
+      if (state.me.lang !== LANG) location.reload();
+    }
+  } catch { /* storage is forbidden */ }
+}
 function gate(message) {
   $("#nav").hidden = true;
   $("#main").style.margin = "0 auto";
   $("#main").replaceChildren(h("div", { class: "gate" }, h("h1", null, "Склад"), h("p", null, message),
-    h("p", { class: "sub" }, "С телефона: кнопка «Открыть склад» в боте. С компьютера: напишите боту /site, он пришлёт вашу постоянную ссылку.")));
+    h("p", { class: "sub" }, "С телефона: кнопка «Открыть склад» в боте. С компьютера: нажмите в боте «Ссылка на сайт», он пришлёт вашу постоянную ссылку.")));
 }
 
 // Other people work at the same time: update quietly, but never under someone's fingers.

@@ -291,6 +291,44 @@ class Sklad:
                 self.db.run("UPDATE products SET barcode=? WHERE id=?", f"2{r['id']:011d}", r["id"])
             return len(empty)
 
+    def labels(self, user: dict) -> list[dict]:
+        """One row per Uzum SKU (as on the cabinet's label page), then our own goods that Uzum does not know."""
+        need(user, 1)
+        own = {r["grp"]: r for r in self.db.q("SELECT * FROM card_names")}
+        items, seen = [], set()
+        for r in self.db.q("SELECT u.*, p.id pid, p.name pname, p.barcode pcode, p.article particle, p.photo pphoto "
+                           "FROM uzum_skus u JOIN products p ON p.id=u.product_id WHERE p.archived=0 "
+                           "ORDER BY u.shop, u.title, u.sku_id"):
+            seen.add(r["pid"])
+            named = own.get(f"u{r['shop_id']}-{r['uz_product']}", {}) if r["uz_product"] else {}
+            items.append({"key": f"s{r['sku_id']}", "product_id": r["pid"], "shop": r["shop"] or "",
+                          "name": named.get("ru") or r["uz_title"] or r["pname"],
+                          "name_uz": named.get("uz") or r["uz_title_uz"] or "",
+                          "variant": r["variant"] or "", "variant_uz": r["variant_uz"] or "",
+                          "code": r["uz_sku"] or r["sku_title"] or r["particle"] or "",
+                          "barcode": r["barcode"] or r["pcode"] or "",
+                          "image": "/photo/" + r["pphoto"] if r["pphoto"] else r["image"] or ""})
+        for p in self.db.q("SELECT * FROM products WHERE archived=0 ORDER BY name"):
+            if p["id"] not in seen:
+                items.append({"key": f"p{p['id']}", "product_id": p["id"], "shop": "", "name": p["name"], "name_uz": "",
+                              "variant": "", "variant_uz": "", "code": p["article"] or "", "barcode": p["barcode"] or "",
+                              "image": "/photo/" + p["photo"] if p["photo"] else ""})
+        return items
+
+    def receive_labels(self, user: dict, data: dict) -> dict:
+        """The employee glued the labels and counted: those pieces go to our warehouse."""
+        need(user, 1)
+        total: dict[int, int] = {}
+        for line in data.get("lines") or []:
+            pid = self.product(line.get("product_id"))["id"]
+            qty = as_int(line.get("qty", 0) or 0, "Количество")
+            if qty:
+                total[pid] = total.get(pid, 0) + qty  # one product can be sold in two shops
+        return self.create_doc(user, {
+            "type": "supply", "arrived": True, "warehouse_id": data.get("warehouse_id") or self.warehouses()[0]["id"],
+            "client_key": data.get("client_key"), "comment": "Приход после наклейки этикеток",
+            "lines": [{"product_id": pid, "qty": qty} for pid, qty in total.items()]}, labels=True)
+
     def set_cell(self, user: dict, pid: int, wid: int, cell: str):
         need(user, 1)
         self.product(pid)
@@ -323,6 +361,21 @@ class Sklad:
 
     def total_good(self, pid: int) -> int:
         return self.db.one("SELECT COALESCE(SUM(qty),0) s FROM moves WHERE product_id=? AND bucket='good'", pid)["s"]
+
+    def set_lang(self, user: dict, lang: str):
+        need(user, 1)
+        if lang not in ("ru", "uz"):
+            raise SkladError("Неверные данные запроса")
+        self.db.run("UPDATE users SET lang=? WHERE id=?", lang, user["id"])
+
+    def card_name(self, user: dict, group: str, ru: str, uz: str):
+        """Our own name of a card in both languages; an empty field brings back the Uzum name."""
+        need(user, 2)
+        group = clean(group, 60)
+        if not group:
+            raise SkladError("Неверные данные запроса")
+        ru, uz = clean(ru, 120), clean(uz, 120)
+        self.db.run("INSERT OR REPLACE INTO card_names(grp,ru,uz) VALUES(?,?,?)", group, ru, uz)
 
     def stock(self, user: dict, warehouse_id: int | None = None) -> list[dict]:
         need(user, 1)
@@ -367,8 +420,19 @@ class Sklad:
             "FROM uzum_skus GROUP BY product_id")}
 
         cards: dict[int, dict] = {}
-        for r in self.db.q("SELECT product_id, shop_id, uz_product, uz_title, variant FROM uzum_skus ORDER BY sku_id"):
+        for r in self.db.q("SELECT product_id, shop_id, uz_product, uz_title, variant, uz_title_uz, variant_uz FROM uzum_skus "
+                           "ORDER BY sku_id"):
             cards.setdefault(r["product_id"], r)
+
+        named = {r["grp"]: r for r in self.db.q("SELECT * FROM card_names")}
+
+        def names(pid: int) -> dict:
+            c = cards.get(pid, {})
+            group = f"u{c['shop_id']}-{c['uz_product']}" if c.get("uz_product") else f"p{pid}"
+            own = named.get(group, {})
+            return {"group": group, "card": own.get("ru") or c.get("uz_title") or "",
+                    "card_uz": own.get("uz") or c.get("uz_title_uz") or "",
+                    "variant": c.get("variant") or "", "variant_uz": c.get("variant_uz") or ""}
 
         rows = []
         for p in self.db.q("SELECT * FROM products WHERE archived=0 ORDER BY name"):
@@ -386,9 +450,7 @@ class Sklad:
                 "id": pid, "name": p["name"], "article": p["article"], "barcode": p["barcode"],
                 "image": f"/photo/{p['photo']}" if p["photo"] else picture(images.get(pid)),
                 "shops": shops.get(pid, []), "sold": max(sold, 0), "sales_known": sales_known,
-                "group": (f"u{cards[pid]['shop_id']}-{cards[pid]['uz_product']}"
-                          if cards.get(pid, {}).get("uz_product") else f"p{pid}"),
-                "card": cards.get(pid, {}).get("uz_title") or "", "variant": cards.get(pid, {}).get("variant") or "",
+                **names(pid),
                 "category": p["category"], "min_qty": p["min_qty"], "cell": ", ".join(cells.get(pid, [])),
                 "good": have, "reserve": res, "available": have - res, "inbound": coming,
                 "outbound": leaving.get(pid, 0), "defect": bad.get(pid, 0),
@@ -477,11 +539,11 @@ class Sklad:
             lines.append(f"…и ещё {len(d['lines']) - limit}")
         return "\n".join(lines)
 
-    def create_doc(self, user: dict, data: dict) -> dict:
+    def create_doc(self, user: dict, data: dict, labels: bool = False) -> dict:
         kind = data.get("type")
         if kind not in TYPES:
             raise SkladError("Неизвестная операция")
-        need(user, CREATE_RANK[kind])
+        need(user, 1 if labels else CREATE_RANK[kind])  # who glues the labels also takes the pieces in
         key = clean(data.get("client_key"), 60) or None
         with self.db.tx():
             if key:

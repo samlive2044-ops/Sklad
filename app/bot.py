@@ -11,15 +11,40 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
-                           LinkPreviewOptions, MenuButtonWebApp, Message, WebAppInfo)
+                           KeyboardButton, LinkPreviewOptions, MenuButtonWebApp, Message, ReplyKeyboardMarkup, WebAppInfo)
 
 from . import excel
 from .core import STATUS_NAMES, TZ, Sklad, SkladError, today
+from .i18n import tr
 
 log = logging.getLogger("bot")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
-HELP = ("Команды:\n/open — открыть склад\n/site — моя постоянная ссылка на сайт\n/uzum — кабинеты Uzum (владелец)\n/stock чехол — остаток товара\n"
-        "/low — что заканчивается\n/returns — возвраты Uzum к приёмке\n/transit — что в пути\n/tasks — открытые задания\n/summary — сводка")
+HELP = "Пользуйтесь кнопками внизу. Чтобы найти товар, просто напишите часть названия."
+# the buttons under the message field; the text of a pressed button comes back as a message
+BUTTONS = {"app": "📦 Склад", "find": "🔍 Найти товар", "low": "⚠️ Заканчивается", "returns": "↩️ Возвраты",
+           "tasks": "📋 Задания", "transit": "🚚 В пути", "summary": "📊 Сводка", "site": "🔗 Ссылка на сайт",
+           "uzum": "🟣 Кабинеты Uzum"}
+ROWS = (("app", "find"), ("tasks", "returns"), ("low", "transit"), ("summary", "site"))
+SWITCH = {"ru": "🌐 O‘zbekcha", "uz": "🌐 Русский"}
+PRESSED = {tr(label, lang): key for key, label in BUTTONS.items() for lang in ("ru", "uz")}
+PRESSED.update({label: "lang" for label in SWITCH.values()})
+
+
+def keyboard(user: dict) -> ReplyKeyboardMarkup:
+    lang = user.get("lang") or "ru"
+    rows = [[KeyboardButton(text=tr(BUTTONS[key], lang)) for key in row] for row in ROWS]
+    last = [KeyboardButton(text=SWITCH[lang])]
+    if user["role"] == "owner":
+        last.append(KeyboardButton(text=tr(BUTTONS["uzum"], lang)))
+    return ReplyKeyboardMarkup(keyboard=rows + [last], resize_keyboard=True, is_persistent=True)
+
+
+async def clear_commands(bot: Bot):
+    """The list behind «/» is not needed any more: everything is on the buttons."""
+    try:
+        await bot.delete_my_commands()
+    except TelegramAPIError as e:
+        log.warning("commands not removed: %s", e)
 
 
 NO_ADDRESS = ("У сайта пока нет адреса, поэтому не открываются ни ссылка, ни кнопка «Открыть склад».\n\n"
@@ -54,15 +79,18 @@ def chunks(text: str, size: int = 4000):
         yield part
 
 
-def stock_lines(rows: list[dict]) -> str:
+def stock_lines(rows: list[dict], lang: str = "ru") -> str:
     if not rows:
-        return "Ничего не нашёл. Напишите часть названия, артикул или штрихкод."
+        return tr("Ничего не нашёл. Напишите часть названия, артикул или штрихкод.", lang)
+    uz = lang == "uz"
     out = []
     for r in rows:
         market = f"Uzum FBO {r['fbo']}, FBS/DBS {r['fbs']}" if r.get("on_uzum") else ""
-        extra = [market, f"в пути {r['inbound']}" if r["inbound"] else "", f"резерв {r['reserve']}" if r["reserve"] else "",
-                 f"брак {r['defect']}" if r["defect"] else "", f"ячейка {r['cell']}" if r["cell"] else ""]
-        out.append(f"• {r['name']}: {r['good']} шт" + "".join(f", {e}" for e in extra if e))
+        extra = [market, tr(f"в пути {r['inbound']}", lang) if r["inbound"] else "",
+                 tr(f"резерв {r['reserve']}", lang) if r["reserve"] else "",
+                 tr(f"брак {r['defect']}", lang) if r["defect"] else "",
+                 tr(f"ячейка {r['cell']}", lang) if r["cell"] else ""]
+        out.append(f"• {r['name']}: {r['good']} {'dona' if uz else 'шт'}" + "".join(f", {e}" for e in extra if e))
     return "\n".join(out)
 
 
@@ -73,8 +101,12 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
     router = Router()
     dp.include_router(router)
 
+    def lang_of(message: Message) -> str:
+        user = sklad.user_by_tg(message.from_user.id) if message.from_user else None
+        return (user or {}).get("lang") or "ru"
+
     async def reply(message: Message, text: str, **kw):
-        for part in chunks(text):
+        for part in chunks(tr(text, lang_of(message))):
             await message.answer(part, link_preview_options=NO_PREVIEW, **kw)
 
     def member(message: Message) -> dict | None:
@@ -84,11 +116,11 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
             return sklad.ensure_owner(owner_id)
         return sklad.user_by_tg(message.from_user.id)
 
-    def open_keyboard() -> InlineKeyboardMarkup | None:
+    def open_keyboard(lang: str = "ru") -> InlineKeyboardMarkup | None:
         if not public_url.startswith("https://"):  # Telegram opens Mini Apps only over https
             return None
         return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-            text="📦 Открыть склад", web_app=WebAppInfo(url=public_url))]])
+            text=tr("📦 Открыть склад", lang), web_app=WebAppInfo(url=public_url))]])
 
     async def denied(message: Message):
         if message.chat.type == "private":
@@ -103,15 +135,19 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
             except SkladError as e:
                 await reply(message, str(e))
                 return
+            if (message.from_user.language_code or "").startswith("uz"):
+                sklad.set_lang(user, "uz")
+                user = sklad.user(user["id"])
             await reply(message, f"Здравствуйте, {user['name']}! Вы подключены к складу.\n\n{HELP}",
-                        reply_markup=open_keyboard())
+                        reply_markup=keyboard(user))
             return
         user = member(message)
         if not user:
             await denied(message)
             return
-        await reply(message, f"Склад{' v' + version if version else ''}. {user['name']}\n\n{HELP}\n\n"
-                    "Можно просто написать название товара.", reply_markup=open_keyboard())
+        head = tr("Склад", user.get("lang") or "ru") + (f" v{version}" if version else "")
+        await reply(message, f"{head}. {user['name']}\n\n{HELP}",
+                    reply_markup=keyboard(user) if message.chat.type == "private" else None)
         if not public_url:
             await reply(message, NO_ADDRESS)
 
@@ -120,8 +156,8 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
         if not member(message):
             await denied(message)
             return
-        keyboard = open_keyboard() if message.chat.type == "private" else None
-        await reply(message, HELP, reply_markup=keyboard)
+        markup = keyboard(member(message)) if message.chat.type == "private" else None
+        await reply(message, HELP, reply_markup=markup)
 
     @router.message(Command("site"))
     async def site(message: Message):
@@ -149,6 +185,30 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
             return
         sklad.reset_link(user["id"])
         await reply(message, "Старая ссылка отключена. Напишите /site, чтобы получить новую.")
+
+    @router.message(F.chat.type == "private", F.text.in_(set(PRESSED)))
+    async def pressed(message: Message, state: FSMContext):
+        user = member(message)
+        if not user:
+            await denied(message)
+            return
+        await state.clear()
+        key = PRESSED[message.text]
+        if key == "lang":
+            sklad.set_lang(user, "ru" if user.get("lang") == "uz" else "uz")
+            user = sklad.user(user["id"])
+            await reply(message, "Выбран русский язык.\nУведомления тоже будут на этом языке.",
+                        reply_markup=keyboard(user))
+        elif key == "app":
+            button = open_keyboard(user.get("lang") or "ru")
+            await reply(message, "Нажмите кнопку, чтобы открыть склад." if button else NO_ADDRESS, reply_markup=button)
+        elif key == "find":
+            await reply(message, "Напишите часть названия, артикул или штрихкод.")
+        elif key == "uzum":
+            await cabinets_cmd(message, state)
+        else:
+            await {"low": low, "returns": returns_cmd, "tasks": tasks, "transit": transit,
+                   "summary": summary, "site": site}[key](message)
 
     # ---------------- Uzum cabinets (owner, private chat only) ----------------
     def owner_of(user_id: int) -> dict | None:
@@ -264,7 +324,7 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
         if not command.args:
             await reply(message, "Напишите так: /stock чехол")
             return
-        await reply(message, stock_lines(sklad.find(command.args)))
+        await reply(message, stock_lines(sklad.find(command.args), lang_of(message)))
 
     @router.message(Command("low"))
     async def low(message: Message):
@@ -273,7 +333,9 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
             await denied(message)
             return
         rows = [r for r in sklad.stock(user) if r["low"]]
-        await reply(message, "🔻 Заканчиваются:\n" + stock_lines(rows[:60]) if rows else "Всё выше минимума 👍")
+        lang = lang_of(message)
+        await reply(message, tr("🔻 Заканчиваются:", lang) + "\n" + stock_lines(rows[:60], lang)
+                    if rows else "Всё выше минимума 👍")
 
     @router.message(Command("transit"))
     async def transit(message: Message):
@@ -284,9 +346,10 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
         out = []
         for d in sklad.docs(user, open_only=True):
             if (d["type"] == "supply") or d["status"] == "sent":
-                eta = f", ждём {d['eta']}" if d["eta"] else ""
-                out.append(f"\n{sklad.title(d)} · {STATUS_NAMES[d['status']].lower()}{eta}")
-                out += [f"• {l['name']} — {l['qty']} шт" for l in d["lines"][:10]]
+                lang = lang_of(message)
+                eta = ", " + tr(f"ждём {d['eta']}", lang) if d["eta"] else ""
+                out.append(f"\n{tr(sklad.title(d), lang)} · {tr(STATUS_NAMES[d['status']], lang).lower()}{eta}")
+                out += [f"• {l['name']} — {l['qty']} {'dona' if lang == 'uz' else 'шт'}" for l in d["lines"][:10]]
         await reply(message, "\n".join(out).strip() or "Сейчас в пути ничего нет.")
 
     @router.message(Command("returns"))
@@ -295,10 +358,12 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
         if not user:
             await denied(message)
             return
-        out = [f"• №{r['number']} ({r['shop']}): {sum(l['qty'] for l in r['lines'])} шт"
-               + (f", платное хранение с {r['paid_from']}" if r["paid_from"] else "")
+        lang = lang_of(message)
+        out = [f"• №{r['number']} ({r['shop']}): {sum(l['qty'] for l in r['lines'])} {'dona' if lang == 'uz' else 'шт'}"
+               + (", " + tr(f"платное хранение с {r['paid_from']}", lang) if r["paid_from"] else "")
                for r in sklad.waiting_returns(user)[:40]]
-        await reply(message, "↩️ Возвраты Uzum к приёмке:\n" + "\n".join(out) if out else "Возвратов к приёмке нет.")
+        await reply(message, tr("↩️ Возвраты Uzum к приёмке:", lang) + "\n" + "\n".join(out)
+                    if out else "Возвратов к приёмке нет.")
 
     @router.message(Command("tasks"))
     async def tasks(message: Message):
@@ -306,10 +371,11 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
         if not user:
             await denied(message)
             return
-        out = [f"• {sklad.title(d)} — {STATUS_NAMES[d['status']].lower()} ({len(d['lines'])} поз.)"
-               for d in sklad.docs(user, open_only=True)]
-        keyboard = open_keyboard() if message.chat.type == "private" else None
-        await reply(message, "\n".join(out) or "Открытых заданий нет.", reply_markup=keyboard)
+        lang = lang_of(message)
+        out = [f"• {tr(sklad.title(d), lang)} — {tr(STATUS_NAMES[d['status']], lang).lower()} "
+               f"({len(d['lines'])} {'ta' if lang == 'uz' else 'поз.'})" for d in sklad.docs(user, open_only=True)]
+        markup = open_keyboard(lang) if message.chat.type == "private" else None
+        await reply(message, "\n".join(out) or "Открытых заданий нет.", reply_markup=markup)
 
     @router.message(Command("summary"))
     async def summary(message: Message):
@@ -345,7 +411,8 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
         if not member(message):
             await denied(message)
             return
-        await reply(message, stock_lines(sklad.find(message.text)))
+        await reply(message, stock_lines(sklad.find(message.text), lang_of(message)),
+                    reply_markup=keyboard(member(message)) if message.chat.type == "private" else None)
 
     return bot, dp
 
@@ -359,7 +426,8 @@ async def send_outbox(bot: Bot, sklad: Sklad, owner_id: int | None) -> None:
         if not target:
             return
         try:
-            for part in chunks(item["text"]):
+            reader = sklad.db.one("SELECT lang FROM users WHERE role='owner' ORDER BY id") or {}
+            for part in chunks(tr(item["text"], reader.get("lang") or "ru")):
                 await bot.send_message(target, part, message_thread_id=int(thread) if chat and thread else None,
                                        link_preview_options=NO_PREVIEW)
         except TelegramRetryAfter as e:
