@@ -163,7 +163,7 @@ function thumb(src, name, cls = "") {
 }
 // Names that exist in two languages
 const pick = (ru, uzbek) => LANG === "uz" ? uzbek || ru || "" : ru || uzbek || "";
-const matches = (r, q) => [r.name, r.article, r.barcode, r.cell, r.card, r.card_uz, r.variant, r.variant_uz]
+const matches = (r, q) => [r.name, r.sku, r.article, r.barcode, r.cell, r.card, r.card_uz, r.variant, r.variant_uz]
   .some((v) => String(v || "").toLowerCase().includes(q));
 async function switchLang() {
   const next = LANG === "uz" ? "ru" : "uz";
@@ -175,11 +175,12 @@ const langButton = (cls) => h("button", { class: cls || null, type: "button", on
   "aria-label": LANG === "uz" ? "Русский язык" : "O‘zbek tili" }, LANG === "uz" ? "🌐 RU" : "🌐 UZ");
 function helpForm() {
   openDialog("Как пользоваться складом", h("ol", null, [
-    "Найти товар: раздел «Остатки» → напишите часть названия или нажмите «Найти по штрихкоду».",
+    "Найти товар: раздел «Остатки» → напишите часть названия или SKU, или нажмите «Найти по штрихкоду».",
+    "Что лежит у вас: нажмите плитку «На моих складах».",
     "Карточка товара: внутри все цвета и размеры (SKU) с количеством у вас и на Uzum.",
     "Привезли товар: нажмите «➕ Приход», выберите карточку, впишите количество, «Сохранить».",
     "Отдаёте товар: нажмите «📤 Отгрузка», выберите товар, «Сохранить». Потом в «Заданиях» нажмите «Отправить».",
-    "Вернули товар: «Возвраты» → «Принять на склад», посчитайте годные и брак.",
+    "Возвраты появляются сами из Uzum. Когда товар приехал: «Возвраты» → «Принять на склад», посчитайте годные и брак.",
     "Посчитали полку: «Другие операции» → «Пересчёт».",
     "Ошиблись: скажите владельцу, он отменит операцию в «Истории».",
   ].map((text) => h("li", null, text))));
@@ -188,16 +189,13 @@ function helpForm() {
 const shopNames = () => [...new Set(state.rows.flatMap((r) => r.shops || []))].sort();
 function stockTag(r) {
   if (r.good > 0) return r.low ? h("span", { class: "tag amber" }, "мало") : null;
-  if (r.fbo > 0 || r.fbs > 0) return h("span", { class: "tag blue" }, "есть на Uzum");
-  return h("span", { class: "tag red" }, "нет нигде");
+  return r.fbo > 0 || r.fbs > 0 ? h("span", { class: "tag blue" }, "есть на Uzum") : null;
 }
 
 // ---------------------------------------------------------------- stock
-const FILTERS = [["all", "Все товары"], ["low", "Заканчиваются"], ["zero", "Нет на моём складе"], ["none", "Нет нигде"], ["inbound", "Есть в пути"],
-  ["reserve", "В резерве"], ["defect", "Есть брак"], ["stale", "Залежались 30 дней"],
-  ["fbo", "Есть на Uzum FBO"], ["nofbo", "Есть у нас, нет на FBO"], ["oversold", "FBS больше, чем есть"]];
-const test = { all: () => true, low: (r) => r.low, zero: (r) => r.good <= 0, none: (r) => r.good <= 0 && r.fbo <= 0 && r.fbs <= 0, inbound: (r) => r.inbound > 0,
-  reserve: (r) => r.reserve > 0, defect: (r) => r.defect > 0, stale: (r) => r.stale,
+const FILTERS = [["all", "Все товары"], ["have", "Есть на моём складе"], ["low", "Заканчиваются"], ["inbound", "Есть в пути"],
+  ["fbo", "Есть на Uzum FBO"], ["nofbo", "Есть у нас, нет на Uzum FBO"], ["oversold", "FBS больше, чем есть"]];
+const test = { all: () => true, have: (r) => r.good > 0, low: (r) => r.low, inbound: (r) => r.inbound > 0,
   fbo: (r) => r.fbo > 0, nofbo: (r) => r.on_uzum && r.fbo <= 0 && r.good > 0, oversold: (r) => r.oversold };
 
 function filtered() {
@@ -223,7 +221,9 @@ function stockTable() {
   const rows = filtered();
   if (!state.rows.length) return h("div", { class: "card empty" }, "Товаров пока нет. ",
     atLeast("senior") ? "Нажмите «Добавить товар» или загрузите Excel в разделе «Ещё»." : "Попросите старшего склада добавить товары.");
-  if (!rows.length) return h("div", { class: "card empty" }, "Ничего не найдено. Измените поиск или фильтр.");
+  if (!rows.length) return h("div", { class: "card empty" }, state.status === "nofbo"
+    ? "Таких нет: всё, что лежит у вас, есть и на Uzum FBO. Всё своё смотрите в «Есть на моём складе»."
+    : "Ничего не найдено. Измените поиск или фильтр.");
   const head = cols.map(([key, label]) => h("th", { "aria-sort": state.sort === key ? (state.dir > 0 ? "ascending" : "descending") : null },
     h("button", { type: "button", onclick: () => { state.dir = state.sort === key ? -state.dir : 1; state.sort = key; drawTable(); } },
       label + (state.sort === key ? (state.dir > 0 ? " ↑" : " ↓") : ""))));
@@ -259,6 +259,7 @@ function grouped(rows) {
   });
 }
 function skuName(r, group) {
+  if (r.sku) return r.sku;
   const variant = pick(r.variant, r.variant_uz);
   if (variant) return LANG === "ru" ? ruVariant(variant) : variant;
   const prefix = commonName(group.items.map((x) => x.name)) + "-";
@@ -272,8 +273,7 @@ function groupCard(g, onclick, extra) {
     h("div", { class: "chips" }, chip("Мой склад " + num(g.good), g.good > 0 ? "green" : ""),
       g.uzum ? chip("Uzum " + num(g.fbo), g.fbo > 0 ? "blue" : "") : null,
       g.fbs > 0 ? chip("FBS " + num(g.fbs)) : null,
-      g.inbound > 0 ? chip("в пути " + num(g.inbound), "amber") : null,
-      g.good <= 0 && g.fbo <= 0 && g.fbs <= 0 ? chip("нет нигде", "red") : null),
+      g.inbound > 0 ? chip("в пути " + num(g.inbound), "amber") : null),
     g.sold > 0 ? h("span", { class: "sub" }, `продано за 30 дней: ${num(g.sold)}`) : null, extra || null);
 }
 function stockCards() {
@@ -350,7 +350,11 @@ function uzumLine() {
 function stockPage() {
   const d = state.dash;
   const kpi = (label, value, filter, warn) => h("button", { type: "button", class: "kpi" + (warn && value ? " warn" : ""),
-    onclick: () => { if (filter === "tasks") return go("tasks"); state.status = filter; render(); } },
+    onclick: () => {
+      if (filter === "tasks") return go("tasks");
+      Object.assign(state, { status: filter, q: "", shop: "", category: "", limit: 60 });
+      render().then(() => $("#list")?.scrollIntoView({ behavior: "smooth" }));
+    } },
     h("span", null, label), h("strong", null, num(value)));
   const categories = [...new Set(state.rows.map((r) => r.category).filter(Boolean))].sort();
   const search = h("input", { type: "search", placeholder: "Название, артикул, штрихкод, ячейка", value: state.q,
@@ -364,7 +368,7 @@ function stockPage() {
     onclick: () => { state.view = id; localStorage.setItem("sklad-view", id); render(); } }, label);
   const wh = select([["", "Все склады"], ...state.me.warehouses.map((w) => [String(w.id), w.name])], state.warehouse,
     (e) => { state.warehouse = e.target.value; refresh(); });
-  const status = select(FILTERS, state.status, (e) => { state.status = e.target.value; drawTable(); });
+  const status = select(FILTERS, state.status, (e) => { state.status = e.target.value; state.limit = 60; drawTable(); });
   const category = select([["", "Все категории"], ...categories.map((c) => [c, c])], state.category,
     (e) => { state.category = e.target.value; drawTable(); });
   const host = h("div");
@@ -375,15 +379,14 @@ function stockPage() {
     h("div", { class: "quick" },
       atLeast("senior") ? h("button", { class: "btn primary", type: "button", onclick: () => newDoc("arrive") }, "➕ Приход") : null,
       h("button", { class: "btn primary", type: "button", onclick: () => newDoc("ship") }, "📤 Отгрузка"),
-      h("button", { class: "btn", type: "button", onclick: () => newDoc("return") }, "↩️ Возврат"),
       h("button", { class: "btn", type: "button", onclick: () => go("labels") }, "🏷 Этикетки"),
       h("button", { class: "btn", type: "button", onclick: () => newDoc() }, "Другие операции")),
     h("div", { class: "kpis" },
-      kpi("SKU", d.products, "all"), kpi("На моих складах", d.good, "all"), kpi("В пути к нам", d.inbound, "inbound"),
+      kpi("SKU", d.products, "all"), kpi("На моих складах", d.good, "have"), kpi("В пути к нам", d.inbound, "inbound"),
       kpi("Заканчиваются", d.low, "low", true), kpi("Открытые задания", d.tasks, "tasks"),
       state.uzum?.enabled ? kpi("На Uzum FBO", d.fbo, "fbo") : null,
       state.uzum?.enabled ? kpi("FBS больше склада", d.oversold, "oversold", true) : null,
-      d.value !== undefined ? kpi("Товара на сумму", d.value, "all") : null),
+      d.value !== undefined ? kpi("Товара на сумму", d.value, "have") : null),
     uzumLine(),
     state.rows.length && !d.good ? h("div", { class: "card" }, h("b", null, "Ваш склад пока пустой"),
       h("p", { class: "sub" }, "Поэтому «Мой склад» везде 0. То, что лежит на складе Uzum, показано отдельно. Чтобы внести товар, который лежит у вас: «Другие операции» → «Пересчёт: внести, что лежит сейчас».")) : null,
@@ -460,7 +463,6 @@ const KINDS = [
   ["arrive", "Приход: товар уже у меня", "Привезли, он лежит на складе. Остаток вырастет сразу.", "senior"],
   ["supply", "Заказал, товар ещё едет", "Например, из Китая. Когда приедет: «Задания» → «Принять товар».", "senior"],
   ["ship", "Отгрузка: отдаю товар", "На Uzum, OLX или клиенту. Остаток уменьшится после «Отправить» в «Заданиях».", "worker"],
-  ["return", "Возврат: товар вернулся", "Годные и брак записываются отдельно.", "worker"],
   ["transfer", "Переместить между моими складами", "Из одного вашего склада в другой.", "worker"],
   ["writeoff", "Списать: брак или потеря", "Старший подтверждает в «Заданиях».", "worker"],
   ["count", "Пересчёт: внести, что лежит сейчас", "Для первого заполнения склада и проверки. Подтверждается в «Заданиях».", "worker"]];
@@ -468,7 +470,7 @@ const KINDS = [
 function newDoc(choice) {
   if (!state.rows.length) return toast("Сначала добавьте товары");
   if (!choice) {
-    return openDialog("Что случилось с товаром?", ...KINDS.filter((k) => atLeast(k[3])).map(([v, title, about]) =>
+    return openDialog("Что случилось с товаром?", ...KINDS.filter((k) => atLeast(k[3]) && (k[0] !== "transfer" || state.me.warehouses.length > 1)).map(([v, title, about]) =>
       h("button", { class: "btn choice", type: "button", onclick: () => newDoc(v) }, h("b", null, title), h("span", { class: "sub" }, about))));
   }
   const kind = choice === "arrive" ? "supply" : choice;
@@ -493,7 +495,7 @@ function newDoc(choice) {
   function add(r) {
     const line = lines.get(r.id);
     if (line) line.qty = Number(line.qty || 0) + 1;
-    else lines.set(r.id, { row: r, qty: kind === "count" ? "" : 1, defect: "" });
+    else lines.set(r.id, { row: r, qty: kind === "count" ? "" : 1 });
     drawLines(); drawGrid();
   }
   let opened = null; // the card whose SKUs are shown
@@ -513,7 +515,7 @@ function newDoc(choice) {
             "aria-label": "Количество: " + r.name, oninput: (e) => {
               if (e.target.value === "") lines.delete(r.id);
               else if (lines.has(r.id)) lines.get(r.id).qty = e.target.value;
-              else lines.set(r.id, { row: r, qty: e.target.value, defect: "" });
+              else lines.set(r.id, { row: r, qty: e.target.value });
               drawLines();
             } });
           return h("div", { class: "sku pick-row" }, thumb(r.image, r.name, "thumb"),
@@ -547,18 +549,16 @@ function newDoc(choice) {
         placeholder: kind === "count" ? "факт" : "шт", oninput: (e) => { l.qty = e.target.value; }, onchange: () => drawGrid() });
       const remove = h("button", { class: "btn danger", type: "button", "aria-label": "Убрать " + l.row.name,
         onclick: () => { lines.delete(l.row.id); drawLines(); drawGrid(); } }, "✕");
-      const defect = kind !== "return" ? null : h("input", { type: "number", min: "0", inputmode: "numeric", value: l.defect,
-        placeholder: "брак", "aria-label": "Брак: " + l.row.name, oninput: (e) => { l.defect = e.target.value; } });
-      return h("div", { class: defect ? "line four" : "line" }, h("div", null, l.row.name,
-        h("span", { class: "sub" }, kind === "count" ? "сколько лежит на самом деле" : "у меня свободно " + num(l.row.available))), qty, defect, remove);
+      return h("div", { class: "line" }, h("div", null, l.row.name,
+        h("span", { class: "sub" }, kind === "count" ? "сколько лежит на самом деле" : "у меня свободно " + num(l.row.available))), qty, remove);
     }) : [h("p", { class: "sub" }, "Пока ничего не выбрано: нажмите на карточку товара ниже.")]));
   }
 
   openDialog(choice === "arrive" ? "Приход на склад" : state.me.types[kind], host,
-    field(kind === "supply" || kind === "return" ? "На какой склад" : "Со склада", wh),
+    field(kind === "supply" ? "На какой склад" : "Со склада", wh),
     kind === "transfer" ? field("На склад", to) : null,
     kind === "ship" ? field("Куда", channel) : null,
-    ["supply", "ship", "return"].includes(kind) ? field("Кому / от кого (необязательно)", party) : null,
+    ["supply", "ship"].includes(kind) ? field("Кому / от кого (необязательно)", party) : null,
     choice === "supply" ? field("Когда ждём", eta) : null,
     choice === "supply" ? h("label", null, planned, " Ещё не выехала (только план)") : null,
     h("h2", null, "Выбрано"), list,
@@ -573,7 +573,7 @@ function newDoc(choice) {
     submit("Сохранить", async () => {
       const items = [...lines.values()].map((l) => {
         if (kind === "count" && l.qty === "") throw new Error("Укажите, сколько насчитали: " + l.row.name);
-        return { product_id: l.row.id, qty: l.qty === "" ? 0 : l.qty, defect_qty: l.defect || 0 };
+        return { product_id: l.row.id, qty: l.qty === "" ? 0 : l.qty };
       });
       const saved = await api("/api/docs", { type: kind, arrived: choice === "arrive", client_key: key, warehouse_id: wh.value,
         to_warehouse_id: to.value, channel: channel.value, party: party.value, eta: eta.value, planned: planned.checked,
@@ -704,8 +704,7 @@ function returnsPage() {
     done: "Уже приняты: товар добавлен в «Мой склад».", skip: "Эти возвраты решили не принимать. Остатки по ним не менялись.",
     utilized: "Uzum уничтожил эти товары, принять их нельзя. Список только для сведения." };
   return [
-    h("div", { class: "head" }, h("h1", null, "Возвраты"),
-      h("button", { class: "btn", type: "button", onclick: () => newDoc("return") }, "Возврат не из Uzum")),
+    h("div", { class: "head" }, h("h1", null, "Возвраты")),
     uzumLine(),
     h("div", { class: "filters" }, ip, shop),
     h("div", { class: "actions view" }, tabs.map(([id, label, list]) => h("button", { type: "button", class: "btn" + (id === current[0] ? " primary" : ""),
@@ -832,8 +831,7 @@ async function refresh() {
     const [stock, dash, docs, returns] = await Promise.all([api("/api/stock" + (state.warehouse ? "?warehouse=" + state.warehouse : "")),
       api("/api/dashboard"), api("/api/docs"), api("/api/returns")]);
     state.returns = returns;
-    state.rows = LANG === "uz" ? stock.rows.map((r) => r.card_uz && r.variant_uz
-      ? { ...r, name: `${r.card_uz} - ${r.variant_uz}` } : r) : stock.rows;
+    state.rows = stock.rows;
     state.uzum = stock.uzum; state.dash = dash; state.docs = docs.docs;
   } catch (e) {
     if (e.status === 401) return gate(e.message);

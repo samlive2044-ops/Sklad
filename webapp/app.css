@@ -116,7 +116,8 @@ dialog::backdrop{background:#0f172a80}
   .sticker{display:flex;align-items:center;justify-content:center;gap:calc(var(--k)*3mm);overflow:hidden;break-after:page;color:#000}
   .sticker:last-child{break-after:auto}
   .sticker svg{width:calc(var(--k)*17mm);height:calc(var(--k)*17mm);fill:#000;flex:none}
-  .sticker .side{writing-mode:vertical-rl;transform:rotate(180deg);width:calc(var(--k)*6mm);height:calc(var(--k)*22mm);overflow:hidden;text-align:center;font-size:calc(var(--k)*6pt);line-height:1.15;overflow-wrap:anywhere}
+  .sticker .side{writing-mode:vertical-rl;transform:rotate(180deg);width:calc(var(--k)*8mm);height:calc(var(--k)*23mm);overflow:hidden;text-align:center;font-size:calc(var(--k)*6pt);line-height:1.15;overflow-wrap:anywhere}
+  .sticker .side.long{font-size:calc(var(--k)*5pt)}
   .sticker .side b{font-size:calc(var(--k)*9pt)}
   .sheet{display:grid;align-content:start;width:210mm;height:296.5mm;box-sizing:border-box;overflow:hidden;break-after:page}
   .sheet:last-child{break-after:auto}

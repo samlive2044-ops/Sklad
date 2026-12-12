@@ -98,6 +98,14 @@ def as_id(value, name: str) -> int:
     return int(text)
 
 
+def sku_code(row) -> str:
+    """The SKU as the Uzum cabinet writes it. `uz_sku` is only its last part («БЕЛЫЙ»),
+    the full one («GAMEPCS-PS4GAME-БЕЛЫЙ») is in the title of the stock row."""
+    short = row.get("uz_sku") or ""
+    full = [t for t in (row.get("title"), row.get("sku_title")) if t and short and t != short and t.endswith(short)]
+    return max(full, key=len) if full else short or row.get("sku_title") or ""
+
+
 class Sklad:
     def __init__(self, db: DB):
         self.db = db
@@ -305,7 +313,7 @@ class Sklad:
                           "name": named.get("ru") or r["uz_title"] or r["pname"],
                           "name_uz": named.get("uz") or r["uz_title_uz"] or "",
                           "variant": r["variant"] or "", "variant_uz": r["variant_uz"] or "",
-                          "code": r["uz_sku"] or r["sku_title"] or r["particle"] or "",
+                          "code": sku_code(r) or r["particle"] or "",
                           "barcode": r["barcode"] or r["pcode"] or "",
                           "image": "/photo/" + r["pphoto"] if r["pphoto"] else r["image"] or ""})
         for p in self.db.q("SELECT * FROM products WHERE archived=0 ORDER BY name"):
@@ -420,7 +428,8 @@ class Sklad:
             "FROM uzum_skus GROUP BY product_id")}
 
         cards: dict[int, dict] = {}
-        for r in self.db.q("SELECT product_id, shop_id, uz_product, uz_title, variant, uz_title_uz, variant_uz FROM uzum_skus "
+        for r in self.db.q("SELECT product_id, shop_id, uz_product, uz_title, variant, uz_title_uz, variant_uz, title, uz_sku, sku_title "
+                           "FROM uzum_skus "
                            "ORDER BY sku_id"):
             cards.setdefault(r["product_id"], r)
 
@@ -432,7 +441,7 @@ class Sklad:
             own = named.get(group, {})
             return {"group": group, "card": own.get("ru") or c.get("uz_title") or "",
                     "card_uz": own.get("uz") or c.get("uz_title_uz") or "",
-                    "variant": c.get("variant") or "", "variant_uz": c.get("variant_uz") or ""}
+                    "variant": c.get("variant") or "", "variant_uz": c.get("variant_uz") or "", "sku": sku_code(c)}
 
         rows = []
         for p in self.db.q("SELECT * FROM products WHERE archived=0 ORDER BY name"):
@@ -901,4 +910,4 @@ class Sklad:
         rows = self.stock({"id": 0, "role": "worker", "active": 1})
         if not q:
             return []
-        return [r for r in rows if q in r["name"].casefold() or q in r["article"].casefold() or q == r["barcode"].casefold()][:limit]
+        return [r for r in rows if q in r["name"].casefold() or q in r["sku"].casefold() or q in r["article"].casefold() or q == r["barcode"].casefold()][:limit]

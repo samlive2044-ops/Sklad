@@ -233,7 +233,7 @@ function qrSvg(rows) {
 function uzumLabel(item, size) {
   const k = Math.min(size.w / 43, size.h / 25); // everything is drawn for 43 x 25 and scaled from it
   const style = `--k:${k.toFixed(3)};width:${size.w}mm;height:${size.cols ? size.h : size.h - 0.4}mm`;
-  return h("div", { class: "sticker", style }, h("div", { class: "side" }, item.code), qrSvg(item.qr),
+  return h("div", { class: "sticker", style }, h("div", { class: "side" + (item.code.length > 34 ? " long" : "") }, item.code), qrSvg(item.qr),
     h("div", { class: "side" }, item.barcode.slice(0, -5), h("b", null, item.barcode.slice(-5))));
 }
 function labelPages(chosen, key) {

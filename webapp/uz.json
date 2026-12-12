@@ -656,5 +656,11 @@
 "38 × 21.2 мм": "38 × 21.2 mm",
 "Термопринтер": "Termoprinter",
 "Обычный принтер, лист A4": "Oddiy printer, A4 varaq",
-"Размер этикетки": "Yorliq o‘lchami"
+"Размер этикетки": "Yorliq o‘lchami",
+"Есть на моём складе": "Mening omborimda bor",
+"Есть у нас, нет на Uzum FBO": "Bizda bor, Uzum FBO’da yo‘q",
+"Возвраты появляются сами из Uzum. Когда товар приехал: «Возвраты» → «Принять на склад», посчитайте годные и брак.": "Qaytarishlar Uzum’dan o‘zi chiqadi. Tovar kelganda: «Qaytarishlar» → «Omborga qabul qilish», yaroqli va brakni sanang.",
+"Найти товар: раздел «Остатки» → напишите часть названия или SKU, или нажмите «Найти по штрихкоду».": "Tovarni topish: «Qoldiqlar» bo‘limi → nomi yoki SKU’ning bir qismini yozing yoki «Shtrix-kod bo‘yicha topish»ni bosing.",
+"Что лежит у вас: нажмите плитку «На моих складах».": "O‘zingizda nima borligini ko‘rish: «Mening omborlarimda» katagini bosing.",
+"Таких нет: всё, что лежит у вас, есть и на Uzum FBO. Всё своё смотрите в «Есть на моём складе».": "Bunday tovar yo‘q: sizdagi hamma narsa Uzum FBO’da ham bor. O‘zingizdagini «Mening omborimda bor»dan ko‘ring."
 }
