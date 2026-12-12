@@ -5,7 +5,8 @@ const initData = tg ? tg.initData : "";
 if (initData) { tg.ready(); tg.expand(); }
 
 const $ = (s) => document.querySelector(s);
-const state = { me: null, page: "stock", rows: [], docs: [], returns: { waiting: [], done: [] }, since: "", dash: {}, warehouse: "", q: "", status: "all", category: "", sort: "name", dir: 1 };
+const state = { me: null, page: "stock", rows: [], docs: [], returns: { waiting: [], done: [] }, since: "", dash: {}, warehouse: "", q: "", status: "all", category: "", sort: "name", dir: 1,
+  shop: "", view: localStorage.getItem("sklad-view") || "cards", limit: 60 };
 
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -134,11 +135,26 @@ async function scan(host, onCode) {
   }
 }
 
+// ---------------------------------------------------------------- pictures
+function noPicture(name, cls) {
+  return h("div", { class: "noimg " + cls, "aria-hidden": "true" }, String(name || "?").trim().slice(0, 1).toUpperCase());
+}
+function thumb(src, name, cls = "") {
+  if (!src) return noPicture(name, cls);
+  return h("img", { class: cls, src, alt: "", loading: "lazy", onerror: (e) => e.target.replaceWith(noPicture(name, cls)) });
+}
+const shopNames = () => [...new Set(state.rows.flatMap((r) => r.shops || []))].sort();
+function stockTag(r) {
+  if (r.good > 0) return r.low ? h("span", { class: "tag amber" }, "мало") : null;
+  if (r.fbo > 0 || r.fbs > 0) return h("span", { class: "tag blue" }, "есть на Uzum");
+  return h("span", { class: "tag red" }, "нет нигде");
+}
+
 // ---------------------------------------------------------------- stock
-const FILTERS = [["all", "Все товары"], ["low", "Заканчиваются"], ["zero", "Нет на складе"], ["inbound", "Есть в пути"],
+const FILTERS = [["all", "Все товары"], ["low", "Заканчиваются"], ["zero", "Нет на моём складе"], ["none", "Нет нигде"], ["inbound", "Есть в пути"],
   ["reserve", "В резерве"], ["defect", "Есть брак"], ["stale", "Залежались 30 дней"],
   ["fbo", "Есть на Uzum FBO"], ["nofbo", "Есть у нас, нет на FBO"], ["oversold", "FBS больше, чем есть"]];
-const test = { all: () => true, low: (r) => r.low, zero: (r) => r.good <= 0, inbound: (r) => r.inbound > 0,
+const test = { all: () => true, low: (r) => r.low, zero: (r) => r.good <= 0, none: (r) => r.good <= 0 && r.fbo <= 0 && r.fbs <= 0, inbound: (r) => r.inbound > 0,
   reserve: (r) => r.reserve > 0, defect: (r) => r.defect > 0, stale: (r) => r.stale,
   fbo: (r) => r.fbo > 0, nofbo: (r) => r.on_uzum && r.fbo <= 0 && r.good > 0, oversold: (r) => r.oversold };
 
@@ -146,6 +162,7 @@ function filtered() {
   const q = state.q.toLowerCase();
   return state.rows
     .filter((r) => test[state.status](r) && (!state.category || r.category === state.category) &&
+      (!state.shop || (r.shops || []).includes(state.shop)) &&
       (!q || r.name.toLowerCase().includes(q) || r.article.toLowerCase().includes(q) || r.barcode.includes(q) || r.cell.toLowerCase().includes(q)))
     .sort((a, b) => {
       const x = a[state.sort], y = b[state.sort];
@@ -157,7 +174,7 @@ function filtered() {
 }
 
 function stockTable() {
-  const cols = [["name", "Товар"], ["good", "На складе"], ["reserve", "Резерв"], ["available", "Свободно"],
+  const cols = [["name", "Товар"], ["good", "Мой склад"], ["reserve", "Резерв"], ["available", "Свободно"],
     ["inbound", "В пути к нам"], ["outbound", "Отправлено"], ["defect", "Брак"],
     ...(state.uzum?.enabled || state.rows.some((r) => r.on_uzum) ? [["fbo", "Uzum FBO"], ["fbs", "FBS/DBS"]] : []),
     ["total", "Всего"], ["days", "Хватит, дней"]];
@@ -170,9 +187,9 @@ function stockTable() {
       label + (state.sort === key ? (state.dir > 0 ? " ↑" : " ↓") : ""))));
   const body = rows.map((r) => h("tr", null, cols.map(([key, label]) => {
     if (key === "name") return h("td", null,
-      r.image ? h("img", { class: "thumb", src: r.image, alt: "", loading: "lazy" }) : null,
+      thumb(r.image, r.name, "thumb"),
       h("button", { class: "btn link", type: "button", onclick: () => productDialog(r.id) }, r.name), " ",
-      r.good <= 0 ? h("span", { class: "tag red" }, "нет") : r.low ? h("span", { class: "tag amber" }, "мало") : null,
+      stockTag(r),
       h("span", { class: "sub" }, [r.article, r.category, r.cell && "ячейка " + r.cell].filter(Boolean).join(" · ")));
     const value = r[key] === null ? "—" : num(r[key]);
     return h("td", { "data-label": label, class: ["reserve", "inbound", "outbound", "defect"].includes(key) && !r[key] ? "zero" : null }, value,
@@ -181,7 +198,24 @@ function stockTable() {
   })));
   return h("div", { class: "table" }, h("table", null, h("thead", null, h("tr", null, head)), h("tbody", null, body)));
 }
-function drawTable() { const box = $("#list"); if (box) box.replaceChildren(stockTable()); }
+function stockCards() {
+  const rows = filtered();
+  if (!state.rows.length || !rows.length) return stockTable(); // the same empty messages
+  const chip = (text, cls = "") => h("span", { class: "tag " + cls }, text);
+  return h("div", null, h("div", { class: "cards" }, rows.slice(0, state.limit).map((r) =>
+    h("button", { type: "button", class: "item", onclick: () => productDialog(r.id) },
+      thumb(r.image, r.name), h("b", null, r.name),
+      h("div", { class: "chips" }, chip("Мой склад " + num(r.good), r.good > 0 ? "green" : ""),
+        r.on_uzum ? chip("Uzum " + num(r.fbo), r.fbo > 0 ? "blue" : "") : null,
+        r.fbs > 0 ? chip("FBS " + num(r.fbs)) : null,
+        r.inbound > 0 ? chip("в пути " + num(r.inbound), "amber") : null,
+        r.fbo <= 0 && r.fbs <= 0 && r.good <= 0 ? chip("нет нигде", "red") : null,
+        r.low ? chip("мало", "amber") : null),
+      r.sold > 0 ? h("span", { class: "sub" }, `продано за 30 дней: ${num(r.sold)}` + (r.days === null ? "" : ` · хватит на ${num(r.days)} дн.`)) : null))),
+    rows.length > state.limit ? h("p", null, h("button", { class: "btn", type: "button",
+      onclick: () => { state.limit += 60; drawTable(); } }, `Показать ещё (${rows.length - state.limit})`)) : null);
+}
+function drawTable() { const box = $("#list"); if (box) box.replaceChildren(state.view === "cards" ? stockCards() : stockTable()); }
 
 function uzumLine() {
   const u = state.uzum;
@@ -205,7 +239,14 @@ function stockPage() {
     h("span", null, label), h("strong", null, num(value)));
   const categories = [...new Set(state.rows.map((r) => r.category).filter(Boolean))].sort();
   const search = h("input", { type: "search", placeholder: "Название, артикул, штрихкод, ячейка", value: state.q,
-    "aria-label": "Поиск товара", oninput: (e) => { state.q = e.target.value.trim(); drawTable(); } });
+    "aria-label": "Поиск товара", oninput: (e) => { state.q = e.target.value.trim(); state.limit = 60; drawTable(); } });
+  const shop = select([["", "Все магазины"], ...shopNames().map((s) => [s, s])], state.shop,
+    (e) => { state.shop = e.target.value; state.limit = 60; drawTable(); });
+  const sorting = select([["name", "По названию"], ["fbo", "Больше на Uzum"], ["sold", "Лучше продаются"], ["good", "Больше на моём складе"]],
+    ["name", "fbo", "sold", "good"].includes(state.sort) ? state.sort : "name",
+    (e) => { state.sort = e.target.value; state.dir = state.sort === "name" ? 1 : -1; drawTable(); });
+  const viewButton = (id, label) => h("button", { type: "button", class: "btn" + (state.view === id ? " primary" : ""),
+    onclick: () => { state.view = id; localStorage.setItem("sklad-view", id); render(); } }, label);
   const wh = select([["", "Все склады"], ...state.me.warehouses.map((w) => [String(w.id), w.name])], state.warehouse,
     (e) => { state.warehouse = e.target.value; refresh(); });
   const status = select(FILTERS, state.status, (e) => { state.status = e.target.value; drawTable(); });
@@ -214,19 +255,23 @@ function stockPage() {
   const host = h("div");
   return [
     h("div", { class: "head" }, h("h1", null, "Остатки"), h("div", { class: "actions" },
-      atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: () => productForm() }, "Добавить товар") : null,
-      h("button", { class: "btn primary", type: "button", onclick: () => newDoc() }, "Новая операция"))),
+      atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: () => productForm() }, "Новый товар вручную") : null,
+      h("button", { class: "btn primary", type: "button", onclick: () => newDoc() }, "Приход / расход"))),
     h("div", { class: "kpis" },
-      kpi("Товаров", d.products, "all"), kpi("Штук на складах", d.good, "all"), kpi("В пути к нам", d.inbound, "inbound"),
+      kpi("Товаров", d.products, "all"), kpi("На моих складах", d.good, "all"), kpi("В пути к нам", d.inbound, "inbound"),
       kpi("Заканчиваются", d.low, "low", true), kpi("Открытые задания", d.tasks, "tasks"),
       state.uzum?.enabled ? kpi("На Uzum FBO", d.fbo, "fbo") : null,
       state.uzum?.enabled ? kpi("FBS больше склада", d.oversold, "oversold", true) : null,
       d.value !== undefined ? kpi("Товара на сумму", d.value, "all") : null),
     uzumLine(),
-    h("div", { class: "filters" }, search, wh, status, category,
-      h("button", { class: "btn", type: "button", onclick: () => scan(host, (code) => { state.q = code; search.value = code; drawTable(); }) }, "Скан")),
+    state.rows.length && !d.good ? h("div", { class: "card" }, h("b", null, "Ваш склад пока пустой"),
+      h("p", { class: "sub" }, "Поэтому «Мой склад» везде 0. То, что лежит на складе Uzum, показано отдельно. Чтобы внести товар, который лежит у вас: «Приход / расход» → «Пересчёт: внести, что лежит сейчас».")) : null,
+    h("div", { class: "filters" }, search, shop, wh, status, category, state.view === "cards" ? sorting : null,
+      h("button", { class: "btn", type: "button", title: "Наведите камеру на штрихкод товара, и он найдётся сам",
+        onclick: () => scan(host, (code) => { state.q = code; search.value = code; drawTable(); }) }, "📷 Найти по штрихкоду")),
+    h("div", { class: "actions view" }, viewButton("cards", "Карточки"), viewButton("table", "Таблица")),
     host,
-    h("div", { id: "list" }, stockTable()),
+    h("div", { id: "list" }, state.view === "cards" ? stockCards() : stockTable()),
   ];
 }
 
@@ -274,6 +319,7 @@ function productForm(p = {}) {
   const price = atLeast("owner") ? input(p.price || "", { type: "number", min: "0", inputmode: "numeric" }) : null;
   const host = h("div");
   openDialog(p.id ? "Изменить товар" : "Новый товар", host,
+    p.id ? null : h("p", { class: "sub" }, "Нужно только для товара, которого нет на Uzum. Товары из Uzum появляются сами после «Обновить из Uzum»."),
     field("Название", name), field("Артикул", article), field("Штрихкод", barcode),
     h("button", { class: "btn", type: "button", onclick: () => scan(host, (c) => { barcode.value = c; }) }, "Сканировать штрихкод"),
     field("Категория", category), field("Минимальный остаток (предупредить, когда меньше)", min),
@@ -289,18 +335,25 @@ function productForm(p = {}) {
 }
 
 // ---------------------------------------------------------------- new operation
-const KINDS = [["supply", "Поставка (товар заказан или едет)", "senior"], ["ship", "Отгрузка", "worker"],
-  ["return", "Возврат", "worker"], ["transfer", "Перемещение между складами", "worker"],
-  ["writeoff", "Списание", "worker"], ["count", "Пересчёт склада", "worker"]];
+const KINDS = [
+  ["arrive", "Приход: товар уже у меня", "Привезли, он лежит на складе. Остаток вырастет сразу.", "senior"],
+  ["supply", "Заказал, товар ещё едет", "Например, из Китая. Когда приедет: «Задания» → «Принять товар».", "senior"],
+  ["ship", "Отгрузка: отдаю товар", "На Uzum, OLX или клиенту. Остаток уменьшится после «Отправить» в «Заданиях».", "worker"],
+  ["return", "Возврат: товар вернулся", "Годные и брак записываются отдельно.", "worker"],
+  ["transfer", "Переместить между моими складами", "Из одного вашего склада в другой.", "worker"],
+  ["writeoff", "Списать: брак или потеря", "Старший подтверждает в «Заданиях».", "worker"],
+  ["count", "Пересчёт: внести, что лежит сейчас", "Для первого заполнения склада и проверки. Подтверждается в «Заданиях».", "worker"]];
 
-function newDoc(kind) {
+function newDoc(choice) {
   if (!state.rows.length) return toast("Сначала добавьте товары");
-  if (!kind) {
-    return openDialog("Новая операция", ...KINDS.filter((k) => atLeast(k[2])).map(([v, t]) =>
-      h("p", null, h("button", { class: "btn", type: "button", style: "width:100%", onclick: () => newDoc(v) }, t))));
+  if (!choice) {
+    return openDialog("Что случилось с товаром?", ...KINDS.filter((k) => atLeast(k[3])).map(([v, title, about]) =>
+      h("button", { class: "btn choice", type: "button", onclick: () => newDoc(v) }, h("b", null, title), h("span", { class: "sub" }, about))));
   }
+  const kind = choice === "arrive" ? "supply" : choice;
   const lines = new Map();
   const key = uid();
+  let shown = 30;
   const warehouses = state.me.warehouses.map((w) => [String(w.id), w.name]);
   const wh = select(warehouses, state.warehouse || warehouses[0][0], () => drawLines());
   const to = select(warehouses, (warehouses[1] || warehouses[0])[0]);
@@ -310,65 +363,79 @@ function newDoc(kind) {
   const planned = h("input", { type: "checkbox", style: "width:auto;min-height:0" });
   const comment = h("textarea");
   const list = h("div");
-  const results = h("div", { class: "pick", hidden: true });
-  const search = h("input", { type: "search", placeholder: "Найдите товар: название, артикул, штрихкод", "aria-label": "Добавить товар" });
+  const grid = h("div", { class: "cards chooser" });
+  const shop = select([["", "Все магазины"], ...shopNames().map((s) => [s, s])], state.shop, () => { shown = 30; drawGrid(); });
+  const search = h("input", { type: "search", placeholder: "Название, артикул, штрихкод", "aria-label": "Найти товар" });
   const host = h("div");
+  const taking = ["ship", "transfer", "writeoff"].includes(kind); // only what we have can be taken
 
-  function add(r, extra = 1) {
+  function add(r) {
     const line = lines.get(r.id);
-    if (line) { if (kind !== "count") line.qty = Number(line.qty || 0) + extra; else line.qty = Number(line.qty || 0) + 1; }
+    if (line) line.qty = Number(line.qty || 0) + 1;
     else lines.set(r.id, { row: r, qty: kind === "count" ? "" : 1, defect: "" });
-    search.value = ""; results.hidden = true; drawLines();
+    drawLines(); drawGrid();
   }
-  function drawResults() {
+  function drawGrid() {
     const q = search.value.trim().toLowerCase();
-    const found = q ? state.rows.filter((r) => r.name.toLowerCase().includes(q) || r.article.toLowerCase().includes(q) || r.barcode.includes(q)).slice(0, 20) : [];
-    results.replaceChildren(...found.map((r) => h("button", { type: "button", onclick: () => add(r) }, `${r.name} · свободно ${num(r.available)}`)));
-    results.hidden = !found.length;
+    const found = state.rows.filter((r) => (!shop.value || (r.shops || []).includes(shop.value)) &&
+      (!q || r.name.toLowerCase().includes(q) || r.article.toLowerCase().includes(q) || r.barcode.includes(q)));
+    if (taking) found.sort((a, b) => (b.available > 0) - (a.available > 0));
+    grid.replaceChildren(...found.slice(0, shown).map((r) => h("button", { type: "button", class: "item", onclick: () => add(r) },
+      thumb(r.image, r.name), h("b", null, r.name),
+      h("span", { class: "sub" }, `у меня ${num(r.available)}` + (r.on_uzum ? ` · Uzum ${num(r.fbo)}` : "")),
+      lines.has(r.id) ? h("span", { class: "badge" }, "✓ " + (lines.get(r.id).qty || "")) : null)),
+      ...(found.length > shown ? [h("button", { type: "button", class: "btn", onclick: () => { shown += 30; drawGrid(); } }, "Показать ещё")] : []),
+      ...(found.length ? [] : [h("p", { class: "sub" }, "Ничего не найдено.")]));
   }
-  search.addEventListener("input", drawResults);
+  search.addEventListener("input", () => { shown = 30; drawGrid(); });
   search.addEventListener("keydown", (e) => {   // a USB barcode reader types the code and presses Enter
     if (e.key !== "Enter") return;
     e.preventDefault();
     const code = search.value.trim();
     const exact = state.rows.find((r) => r.barcode === code || r.article === code);
-    if (exact) add(exact);
+    if (exact) { search.value = ""; add(exact); }
   });
   function drawLines() {
-    list.replaceChildren(...[...lines.values()].map((l) => {
+    list.replaceChildren(...(lines.size ? [...lines.values()].map((l) => {
       const qty = h("input", { type: "number", min: "0", inputmode: "numeric", value: l.qty, "aria-label": "Количество: " + l.row.name,
-        placeholder: kind === "count" ? "факт" : "шт", oninput: (e) => { l.qty = e.target.value; } });
-      const second = kind === "return"
-        ? h("input", { type: "number", min: "0", inputmode: "numeric", value: l.defect, placeholder: "брак", "aria-label": "Брак: " + l.row.name, oninput: (e) => { l.defect = e.target.value; } })
-        : h("button", { class: "btn danger", type: "button", "aria-label": "Убрать " + l.row.name, onclick: () => { lines.delete(l.row.id); drawLines(); } }, "✕");
-      return h("div", { class: kind === "return" ? "line three" : "line" }, h("div", null, l.row.name,
-        h("span", { class: "sub" }, kind === "count" ? "сколько лежит на самом деле" : "свободно " + num(l.row.available))), qty, second);
-    }));
+        placeholder: kind === "count" ? "факт" : "шт", oninput: (e) => { l.qty = e.target.value; drawGrid(); } });
+      const remove = h("button", { class: "btn danger", type: "button", "aria-label": "Убрать " + l.row.name,
+        onclick: () => { lines.delete(l.row.id); drawLines(); drawGrid(); } }, "✕");
+      const defect = kind !== "return" ? null : h("input", { type: "number", min: "0", inputmode: "numeric", value: l.defect,
+        placeholder: "брак", "aria-label": "Брак: " + l.row.name, oninput: (e) => { l.defect = e.target.value; } });
+      return h("div", { class: defect ? "line four" : "line" }, h("div", null, l.row.name,
+        h("span", { class: "sub" }, kind === "count" ? "сколько лежит на самом деле" : "у меня свободно " + num(l.row.available))), qty, defect, remove);
+    }) : [h("p", { class: "sub" }, "Пока ничего не выбрано: нажмите на карточку товара ниже.")]));
   }
 
-  openDialog(state.me.types[kind], host,
+  openDialog(choice === "arrive" ? "Приход на склад" : state.me.types[kind], host,
     field(kind === "supply" || kind === "return" ? "На какой склад" : "Со склада", wh),
     kind === "transfer" ? field("На склад", to) : null,
     kind === "ship" ? field("Куда", channel) : null,
-    ["supply", "ship", "return"].includes(kind) ? field("Кому / от кого", party) : null,
-    kind === "supply" ? field("Когда ждём", eta) : null,
-    kind === "supply" ? h("label", null, planned, " Ещё не выехала (только план)") : null,
-    h("label", null, "Товары"),
+    ["supply", "ship", "return"].includes(kind) ? field("Кому / от кого (необязательно)", party) : null,
+    choice === "supply" ? field("Когда ждём", eta) : null,
+    choice === "supply" ? h("label", null, planned, " Ещё не выехала (только план)") : null,
+    h("h2", null, "Выбрано"), list,
+    h("h2", null, "Товары"),
+    shopNames().length ? field("Магазин", shop) : null,
     h("div", { class: "row" }, search, h("button", { class: "btn", type: "button", onclick: () => scan(host, (code) => {
       const found = state.rows.find((r) => r.barcode === code);
       if (found) add(found); else toast("Товара со штрихкодом " + code + " нет");
-    }) }, "Скан")),
-    results, list,
+    }) }, "📷 Штрихкод")),
+    grid,
     field(kind === "writeoff" ? "Причина списания (обязательно)" : "Комментарий", comment),
     submit("Сохранить", async () => {
       const items = [...lines.values()].map((l) => {
         if (kind === "count" && l.qty === "") throw new Error("Укажите, сколько насчитали: " + l.row.name);
         return { product_id: l.row.id, qty: l.qty === "" ? 0 : l.qty, defect_qty: l.defect || 0 };
       });
-      const saved = await api("/api/docs", { type: kind, client_key: key, warehouse_id: wh.value, to_warehouse_id: to.value,
-        channel: channel.value, party: party.value, eta: eta.value, planned: planned.checked, comment: comment.value, lines: items });
+      const saved = await api("/api/docs", { type: kind, arrived: choice === "arrive", client_key: key, warehouse_id: wh.value,
+        to_warehouse_id: to.value, channel: channel.value, party: party.value, eta: eta.value, planned: planned.checked,
+        comment: comment.value, lines: items });
       closeDialog(); toast(saved.queued ? "Нет интернета: операция отправится позже" : "Сохранено"); refresh();
     }));
+  drawLines();
+  drawGrid();
 }
 
 // ---------------------------------------------------------------- tasks and history
@@ -420,7 +487,7 @@ function receiveForm(d) {
 
 function docsPage(title, items, emptyText) {
   return [h("div", { class: "head" }, h("h1", null, title),
-    h("button", { class: "btn primary", type: "button", onclick: () => newDoc() }, "Новая операция")),
+    h("button", { class: "btn primary", type: "button", onclick: () => newDoc() }, "Приход / расход")),
     items.length ? items.map(docCard) : h("div", { class: "card empty" }, emptyText)];
 }
 

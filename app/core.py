@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
@@ -21,6 +22,22 @@ CHANNELS = {"uzum": "Uzum", "olx": "OLX", "client": "Клиент", "other": "Д
 OPEN_STATUSES = ("planned", "transit", "sent", "pending")
 CREATE_RANK = {"supply": 2, "ship": 1, "transfer": 1, "return": 1, "writeoff": 1, "count": 1}
 MAX_QTY = 10_000_000
+PICTURE_SIZE = "t_product_240_high.jpg"
+
+
+def picture(url) -> str:
+    """Uzum often gives only the key of a picture: https://images.uzum.uz/<key>. The file name is added here."""
+    url = str(url or "").strip()
+    if url.startswith("//"):
+        url = "https:" + url
+    if not url.startswith("https://") or len(url) > 400:
+        return ""
+    if url.startswith("https://images.uzum.uz/"):
+        if re.search(r"/(t_product_[^/]*|original\.jpg)$", url):
+            return url.rsplit("/", 1)[0] + "/" + PICTURE_SIZE
+        if not re.search(r"\.(jpe?g|png|webp)$", url, re.I):
+            return url.rstrip("/") + "/" + PICTURE_SIZE
+    return url
 
 
 class SkladError(Exception):
@@ -314,6 +331,13 @@ class Sklad:
         f, a = where("m.warehouse_id")
         shipped = grouped("SELECT m.product_id, -SUM(m.qty) n FROM moves m JOIN docs d ON d.id=m.doc_id "
                           f"WHERE d.type='ship' AND m.created_at>?{f} GROUP BY m.product_id", since, *a)
+        # sales outside Uzum: goods sent to Uzum warehouses are not sold yet
+        f, a = where("m.warehouse_id")
+        direct = grouped("SELECT m.product_id, -SUM(m.qty) n FROM moves m JOIN docs d ON d.id=m.doc_id "
+                         f"WHERE d.type='ship' AND d.channel<>'uzum' AND m.created_at>?{f} GROUP BY m.product_id", since, *a)
+        shops: dict[int, list[str]] = {}
+        for r in self.db.q("SELECT DISTINCT product_id, shop FROM uzum_skus ORDER BY shop"):
+            shops.setdefault(r["product_id"], []).append(r["shop"])
         cells: dict[int, list[str]] = {}
         f, a = where("warehouse_id")
         for r in self.db.q(f"SELECT * FROM cells WHERE cell<>''{f} ORDER BY warehouse_id", *a):
@@ -322,7 +346,7 @@ class Sklad:
         images = {r["product_id"]: r["image"] for r in self.db.q(
             "SELECT product_id, MAX(image) image FROM uzum_skus GROUP BY product_id")}
         uzum = {r["product_id"]: r for r in self.db.q(
-            "SELECT product_id, SUM(fbo) fbo, SUM(fbs) fbs, MAX(fbs_on) fbs_on, MAX(dbs_on) dbs_on "
+            "SELECT product_id, SUM(fbo) fbo, SUM(fbs) fbs, MAX(fbs_on) fbs_on, MAX(dbs_on) dbs_on, SUM(sold30) sold "
             "FROM uzum_skus GROUP BY product_id")}
 
         rows = []
@@ -331,10 +355,16 @@ class Sklad:
             have, res = good.get(pid, 0), reserve.get(pid, 0)
             coming = inbound.get(pid, 0) + moving.get(pid, 0)
             sold = shipped.get(pid, 0)
+            for_sale = max(have - res, 0)
+            sales_known = pid in uzum and uzum[pid]["sold"] is not None
+            if sales_known:  # Uzum sales plus our own sales; the stock in Uzum counts too
+                sold = uzum[pid]["sold"] + direct.get(pid, 0)
+                for_sale = max(have - res, uzum[pid]["fbs"], 0) + uzum[pid]["fbo"]
             total_have = have if not wid else self.total_good(pid)
             row = {
                 "id": pid, "name": p["name"], "article": p["article"], "barcode": p["barcode"],
-                "image": f"/photo/{p['photo']}" if p["photo"] else images.get(pid) or "",
+                "image": f"/photo/{p['photo']}" if p["photo"] else picture(images.get(pid)),
+                "shops": shops.get(pid, []), "sold": max(sold, 0), "sales_known": sales_known,
                 "category": p["category"], "min_qty": p["min_qty"], "cell": ", ".join(cells.get(pid, [])),
                 "good": have, "reserve": res, "available": have - res, "inbound": coming,
                 "outbound": leaving.get(pid, 0), "defect": bad.get(pid, 0),
@@ -346,7 +376,7 @@ class Sklad:
                 "schemes": "+".join(n for n, on in (("FBS", uzum.get(pid, {}).get("fbs_on")),
                                                     ("DBS", uzum.get(pid, {}).get("dbs_on"))) if on),
                 "oversold": not wid and pid in uzum and uzum[pid]["fbs"] > max(have - res, 0),
-                "days": int(max(have - res, 0) * 30 / sold) if sold > 0 else None,
+                "days": int(for_sale * 30 / sold) if sold > 0 else None,
                 "low": p["min_qty"] > 0 and total_have <= p["min_qty"],
                 "stale": have > 0 and sold <= 0 and p["created_at"] < since,
             }
@@ -371,6 +401,8 @@ class Sklad:
             "LEFT JOIN users u ON u.id=m.user_id WHERE m.product_id=? ORDER BY m.id DESC LIMIT 100", p["id"])
         uzum = self.db.q("SELECT sku_id, account, shop, title, fbo, fbs, fbs_on, dbs_on, listed, image FROM uzum_skus "
                          "WHERE product_id=? ORDER BY shop", p["id"])
+        for u in uzum:
+            u["image"] = picture(u["image"])
         return {"product": p, "places": places, "history": history, "uzum": uzum}
 
     # ---------------------------------------------------------------- operations
@@ -497,6 +529,8 @@ class Sklad:
 
             d = self.doc(doc_id)
             self.event(user["id"], doc_id, f"{self.title(d)}: создано")
+            if kind == "supply" and data.get("arrived"):  # the goods are already here: take them in at once
+                return self.act(user, doc_id, "receive", {})
             who = user["name"]
             if kind == "supply":
                 head = "🚚 Товар в пути" if status == "transit" else "📝 План поставки"

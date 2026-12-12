@@ -229,6 +229,8 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         kind = q.get("kind")
         if kind == "profit":
             return web.json_response(money.profit(u, q.get("from", ""), q.get("to", "")))
+        if kind == "uzum":
+            return web.json_response(money.uzum_summary(u))
         if kind == "movement":
             return web.json_response(money.movement(u, q.get("from", ""), q.get("to", "")))
         return web.json_response(money.purchase(u, q.get("days") or 45))

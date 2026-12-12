@@ -63,7 +63,8 @@ COLUMNS = {  # added after version 1: CREATE TABLE above does not change a table
     "docs": ["partner_id INTEGER"],
     "doc_lines": ["price INTEGER DEFAULT 0", "cost INTEGER DEFAULT 0"],
     "uzum_skus": ["image TEXT DEFAULT ''", "barcode TEXT DEFAULT ''", "sku_title TEXT DEFAULT ''",
-                  "product_title TEXT DEFAULT ''", "listed INTEGER DEFAULT 0"],
+                  "product_title TEXT DEFAULT ''", "listed INTEGER DEFAULT 0",
+                  "uz_product INTEGER", "uz_sku TEXT DEFAULT ''", "sold30 INTEGER"],
 }
 
 

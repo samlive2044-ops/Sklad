@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from datetime import datetime, timedelta
 
-from .core import TZ, Sklad, SkladError, as_int, clean, need, now, today
+from .core import TZ, Sklad, SkladError, as_int, clean, need, now, today, picture
 
 PARTNER_KINDS = {"supplier": "Поставщик", "client": "Клиент", "both": "Поставщик и клиент"}
 IN_CATEGORIES = ["Оплата от клиента", "Выплата Uzum", "Прочий приход"]
@@ -200,6 +200,19 @@ class Money:
             r["end_qty"] = r["start_qty"] + r["came"] - r["left_qty"]
         return {"from": start, "to": end, "rows": rows}
 
+    def uzum_summary(self, user: dict) -> dict:
+        """What lies in Uzum and what was sold in 30 days, by shop and by SKU."""
+        need(user, 2)
+        shops = self.db.q(
+            "SELECT shop, COUNT(*) skus, COALESCE(SUM(fbo),0) fbo, COALESCE(SUM(fbs),0) fbs, SUM(sold30) sold, "
+            "SUM(CASE WHEN fbo+fbs<=0 THEN 1 ELSE 0 END) empty FROM uzum_skus GROUP BY shop ORDER BY shop")
+        top = self.db.q("SELECT title, shop, image, sold30 sold, fbo, fbs FROM uzum_skus WHERE sold30>0 "
+                        "ORDER BY sold30 DESC, title LIMIT 100")
+        for r in top:
+            r["image"] = picture(r["image"])
+            r["days"] = int(max(r["fbo"] + r["fbs"], 0) * 30 / r["sold"])
+        return {"shops": shops, "top": top, "loaded": any(s["sold"] is not None for s in shops)}
+
     def purchase(self, user: dict, days=45) -> dict:
         """What to order: enough for `days` at the speed of the last 30 days, plus the minimum."""
         need(user, 2)
@@ -210,10 +223,13 @@ class Money:
             "WHERE d.type='ship' AND m.created_at>? GROUP BY m.product_id", since)}
         rows = []
         for r in self.sklad.stock(user):
-            speed = max(sold.get(r["id"], 0), 0) / 30
-            want = math.ceil(speed * days) + r["min_qty"]
-            have = max(r["available"], 0) + r["inbound"] + r["fbo"]
+            if r["sales_known"]:  # sales in Uzum and outside it
+                month, own = r["sold"], max(r["available"], r["fbs"], 0)
+            else:
+                month, own = max(sold.get(r["id"], 0), 0), max(r["available"], 0)
+            want = math.ceil(month * days / 30) + r["min_qty"]
+            have = own + r["inbound"] + r["fbo"]
             if want > have:
-                rows.append({"name": r["name"], "article": r["article"], "per_month": sold.get(r["id"], 0),
+                rows.append({"name": r["name"], "article": r["article"], "image": r["image"], "per_month": month,
                              "have": have, "order": want - have})
         return {"days": days, "rows": sorted(rows, key=lambda r: -r["order"])}

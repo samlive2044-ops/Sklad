@@ -11,7 +11,7 @@ import logging
 
 import aiohttp
 
-from .core import Sklad, SkladError, as_int, clean, need, now
+from .core import Sklad, SkladError, as_int, clean, need, now, picture
 
 BASE = "https://api-seller.uzum.uz/api/seller-openapi"
 log = logging.getLogger("uzum")
@@ -121,7 +121,8 @@ async def fetch_account(session, token: str) -> list[dict]:
                         "fbs": int((stock["amount"] if "amount" in stock else sku.get("quantityFbs")) or 0),
                         "fbs_on": bool(stock.get("fbsLinked")), "dbs_on": bool(stock.get("dbsLinked")),
                         "cost": int(sku.get("purchasePrice") or 0), "archived": bool(sku.get("archived")),
-                        "image": str(sku.get("previewImage") or product.get("image") or "")[:400],
+                        "image": picture(sku.get("previewImage") or product.get("image")),
+                        "uz_product": product.get("productId"), "uz_sku": str(sku.get("skuTitle") or ""),
                         "listed": int("amount" in stock), "sku_title": str(stock.get("skuTitle") or ""),
                         "product_title": str(stock.get("productTitle") or ""),
                     })
@@ -173,6 +174,67 @@ async def fetch_returns(session, token: str, known: dict) -> list[dict]:
             if len(items) < 50:
                 break
     return out
+
+
+async def fetch_sales(session, token: str, shop_ids: list, days: int = 30) -> list[dict]:
+    """Order items of the last days (the finance list of the official API), newest first."""
+    until = now()
+    since = until - days * 86400
+
+    def seconds(item):
+        date = item.get("date")
+        if not isinstance(date, (int, float)):
+            return None
+        return date / 1000 if date > 10**11 else date
+
+    items: list[dict] = []
+    for page in range(300):
+        data = unwrap(await get(session, token, "/v1/finance/orders", {
+            "shopIds": ",".join(map(str, shop_ids)), "dateFrom": since * 1000, "dateTo": until * 1000,
+            "page": page, "size": 100, "group": "false"}), "orderItems") or {}
+        part = data.get("orderItems") or []
+        items += part
+        dates = [seconds(i) for i in part if seconds(i) is not None]
+        if not part or len(items) >= (data.get("totalElements") or 0) or (dates and min(dates) < since):
+            break
+    # the date is checked again here: whatever is older than the period does not count
+    return [i for i in items if seconds(i) is None or seconds(i) >= since]
+
+
+def apply_sales(sklad: Sklad, account: str, items: list[dict]) -> int:
+    """Pieces sold in 30 days per SKU. Returns how many pieces could not be matched to a SKU."""
+    db = sklad.db
+    rows = db.q("SELECT sku_id, title, sku_title, uz_product, uz_sku FROM uzum_skus WHERE account=?", account)
+    ids = {r["sku_id"] for r in rows}
+    by_pair, by_title, by_product = {}, {}, {}
+    for r in rows:
+        by_product.setdefault(r["uz_product"], []).append(r["sku_id"])
+        for title in (r["uz_sku"], r["sku_title"], r["title"]):
+            if title:
+                by_pair.setdefault((r["uz_product"], title), r["sku_id"])
+                by_title.setdefault(title, set()).add(r["sku_id"])
+    sold: dict[int, int] = {}
+    lost = 0
+    for item in items:
+        if str(item.get("status") or "").upper() == "CANCELED":
+            continue
+        units = max(int(item.get("amount") or 0) - int(item.get("cancelled") or 0), 0)
+        if not units:
+            continue
+        product, title = item.get("productId"), str(item.get("skuTitle") or "")
+        sku = item.get("skuId") if item.get("skuId") in ids else by_pair.get((product, title))
+        if sku is None and len(by_title.get(title, ())) == 1:
+            sku = next(iter(by_title[title]))
+        if sku is None and len(by_product.get(product, ())) == 1:
+            sku = by_product[product][0]
+        if sku is None:
+            lost += units
+        else:
+            sold[sku] = sold.get(sku, 0) + units
+    with db.tx():
+        for sku_id in ids:
+            db.run("UPDATE uzum_skus SET sold30=? WHERE sku_id=?", sold.get(sku_id, 0), sku_id)
+    return lost
 
 
 def apply_returns(sklad: Sklad, account: str, rows: list[dict]) -> int:
@@ -244,9 +306,10 @@ def apply(sklad: Sklad, account: str, rows: list[dict]) -> dict:
                    row["sku_id"], account, row["shop_id"], row["shop"], row["title"], row["fbo"], row["fbs"],
                    int(row["fbs_on"]), int(row["dbs_on"]), pid, now())
             image = row.get("image", "")
-            db.run("UPDATE uzum_skus SET image=?, barcode=?, sku_title=?, product_title=?, listed=? WHERE sku_id=?",
-                   image if image.startswith("https://") else "", row["barcode"], row.get("sku_title", ""),
-                   row.get("product_title", ""), row.get("listed", 0), row["sku_id"])
+            db.run("UPDATE uzum_skus SET image=?, barcode=?, sku_title=?, product_title=?, listed=?, uz_product=?, "
+                   "uz_sku=?, sold30=? WHERE sku_id=?", picture(image), row["barcode"], row.get("sku_title", ""),
+                   row.get("product_title", ""), row.get("listed", 0), row.get("uz_product"), row.get("uz_sku", ""),
+                   (before or {}).get("sold30"), row["sku_id"])
         for sku_id in old:  # no longer listed in this account
             db.run("DELETE FROM uzum_skus WHERE sku_id=?", sku_id)
         if gone:
@@ -366,7 +429,8 @@ class UzumSync:
                             continue
                         result = apply(self.sklad, name, rows)
                     except UzumError as e:
-                        errors.append(f"{name}: {e}")
+                        where = " (из настроек Railway, переменная UZUM_ACCOUNTS)" if (name, token) in self.env else ""
+                        errors.append(f"{name}{where}: {e}")
                         continue
                     except Exception:
                         log.exception("sync of %s failed", name)
@@ -379,6 +443,13 @@ class UzumSync:
                         self.sklad.db.set_setting(f"shops:{name}", json.dumps(shops, ensure_ascii=False))
                     except Exception:
                         log.warning("shop names of %s not loaded", name)
+                    try:  # sales for the reports; stocks stay even if this fails
+                        apply_sales(self.sklad, name, await fetch_sales(session, token, sorted({r["shop_id"] for r in rows})))
+                    except UzumError as e:
+                        errors.append(f"{name}, продажи: {e}")
+                    except Exception:
+                        log.exception("sales of %s failed", name)
+                        errors.append(f"{name}: не удалось загрузить продажи")
                     try:  # separately: a failure here must not spoil the stock numbers
                         known = {r["id"]: r for r in self.sklad.db.q("SELECT * FROM uzum_returns WHERE account=?", name)}
                         apply_returns(self.sklad, name, await fetch_returns(session, token, known))

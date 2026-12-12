@@ -162,9 +162,16 @@ function cabinetForm() {
 }
 
 // ---------------------------------------------------------------- reports
-const REPORTS = { movement: "Движение товаров", purchase: "Что заказать", profit: "Прибыль" };
+const REPORTS = { uzum: "Продажи Uzum", purchase: "Что заказать", movement: "Мой склад: приход и расход", profit: "Прибыль не с Uzum" };
+const ABOUT = {
+  uzum: "Что лежит на Uzum и что продалось за последние 30 дней, по вашим магазинам.",
+  purchase: "Какие товары кончатся раньше, чем через указанное число дней, и сколько штук заказать. Считается по продажам за 30 дней.",
+  movement: "Сколько товара пришло на ваш склад и ушло с него. Появится после первых операций «Приход / расход».",
+  profit: "Только ваши отгрузки не на Uzum (OLX, клиенты), у которых внесены цены. Прибыль на Uzum смотрите в Uzum-боте.",
+};
+const named = (image, name, note) => h("div", null, thumb(image, name, "thumb"), name, note ? h("span", { class: "sub" }, note) : null);
 async function reportsPage() {
-  if (!state.report || (state.report === "profit" && !atLeast("owner"))) state.report = "movement";
+  if (!state.report || (state.report === "profit" && !atLeast("owner"))) state.report = "uzum";
   const kind = state.report, out = h("div");
   const from = dateInput(state.from), to = dateInput(state.to), days = h("input", { type: "number", min: "1", value: state.coverDays || 45 });
   const load = async () => {
@@ -172,14 +179,23 @@ async function reportsPage() {
     try {
       const q = new URLSearchParams({ kind, from: from.value, to: to.value, days: days.value || 45 });
       const r = await api("/api/report?" + q);
-      if (kind === "movement") out.replaceChildren(table(["Товар", "Было", "Пришло", "Ушло", "Стало"],
-        r.rows.map((x) => [x.name, x.start_qty, x.came, x.left_qty, x.end_qty]), "За этот период движений нет."));
-      else if (kind === "purchase") out.replaceChildren(table(["Товар", "Ушло за 30 дней", "Есть и едет", "Заказать"],
-        r.rows.map((x) => [x.name, x.per_month, x.have, x.order]), "Запаса хватает по всем товарам."));
+      if (kind === "uzum") out.replaceChildren(...[
+        !r.shops.length ? h("div", { class: "card empty" }, "Сначала добавьте кабинет Uzum: «Ещё» → «Кабинеты Uzum».") : null,
+        r.shops.length && !r.loaded ? h("div", { class: "card empty" }, "Продажи ещё не загружены. Откройте «Остатки» и нажмите «Обновить из Uzum».") : null,
+        ...r.shops.map((s) => h("div", { class: "card" }, h("b", null, s.shop), h("div", { class: "kpis" },
+          kpiBox("Продано за 30 дней, шт", s.sold), kpiBox("На складе Uzum, шт", s.fbo), kpiBox("FBS/DBS, шт", s.fbs),
+          kpiBox("Позиций всего", s.skus), kpiBox("Из них закончились", s.empty, true)))),
+        r.top.length ? h("h2", null, "Что лучше всего продаётся") : null,
+        r.top.length ? table(["Товар", "Продано за 30 дней", "Есть на Uzum", "Хватит, дней"],
+          r.top.map((x) => [named(x.image, x.title, x.shop), x.sold, x.fbo + x.fbs, x.days]), "") : null].filter(Boolean));
+      else if (kind === "movement") out.replaceChildren(table(["Товар", "Было", "Пришло", "Ушло", "Стало"],
+        r.rows.map((x) => [x.name, x.start_qty, x.came, x.left_qty, x.end_qty]), "За этот период на вашем складе ничего не приходило и не уходило."));
+      else if (kind === "purchase") out.replaceChildren(table(["Товар", "Продано за 30 дней", "Есть и едет", "Заказать"],
+        r.rows.map((x) => [named(x.image, x.name), x.per_month, x.have, x.order]),
+        "Заказывать нечего: по продажам за 30 дней запаса хватает."));
       else out.replaceChildren(...[
         h("div", { class: "kpis" }, kpiBox("Выручка", r.revenue), kpiBox("Себестоимость", r.cost),
           kpiBox("Расходы", r.expenses.reduce((s, e) => s + e.amount, 0)), kpiBox("Прибыль", r.profit)),
-        h("p", { class: "sub" }, "Считаются отгрузки не на Uzum, у которых внесены цены. Продажи на Uzum смотрите в Uzum-боте."),
         table(["Товар", "Штук", "Выручка", "Себестоимость", "Прибыль"], r.rows.map((x) => [x.name, x.qty, x.revenue, x.cost, x.profit]), "Продаж с ценами за период нет."),
         r.expenses.length ? table(["Расход", "Сумма"], r.expenses.map((e) => [e.category, e.amount]), "") : null].filter(Boolean));
     } catch (e) { out.replaceChildren(h("div", { class: "error" }, e.message)); }
@@ -189,9 +205,10 @@ async function reportsPage() {
     .map(([id, label]) => h("button", { type: "button", class: "btn" + (id === kind ? " primary" : ""), onclick: () => { state.report = id; render(); } }, label));
   await load();
   return [h("div", { class: "head" }, h("h1", null, "Отчёты")), h("div", { class: "actions" }, tabs),
+    h("p", { class: "sub" }, ABOUT[kind]),
     kind === "purchase" ? field("На сколько дней нужен запас", days)
-      : h("div", { class: "row dates" }, field("С даты", from), field("По дату", to)),
-    out];
+      : kind === "uzum" ? null : h("div", { class: "row dates" }, field("С даты", from), field("По дату", to)),
+    out].filter(Boolean);
 }
 
 // ---------------------------------------------------------------- barcode labels (Code 128, set B)
