@@ -13,7 +13,7 @@ from datetime import datetime
 
 import aiohttp
 
-from .core import Sklad, SkladError, as_int, clean, day, need, now, picture, sku_code
+from .core import Sklad, SkladError, as_int, clean, day, need, now, picture, sku_code, today
 
 BASE = "https://api-seller.uzum.uz/api/seller-openapi"
 log = logging.getLogger("uzum")
@@ -21,6 +21,26 @@ log = logging.getLogger("uzum")
 
 class UzumError(Exception):
     """A message that is safe to show (never contains the token)."""
+
+
+class Refused(UzumError):
+    """403: the key is real, but Uzum does not let it see this one thing."""
+
+
+class Stocks(list):
+    """SKU rows of one account and what could not be read."""
+
+    def __init__(self, rows=(), skipped=(), notes=()):
+        super().__init__(rows)
+        self.skipped, self.notes = set(skipped), list(notes)
+
+
+def refused_what(path: str) -> str:
+    for part, words in (("/fbs/", "остатки FBS"), ("/invoice", "накладные"), ("/return", "возвраты"),
+                        ("/finance/", "продажи"), ("/product/", "товары"), ("/shops", "список магазинов")):
+        if part in path:
+            return words
+    return "данные"
 
 
 def parse_accounts(text: str) -> list[tuple[str, str]]:
@@ -49,8 +69,10 @@ async def get(session: aiohttp.ClientSession, token: str, path: str, params: dic
                 if r.status == 429 or r.status >= 500:
                     await asyncio.sleep(3 * (attempt + 1))
                     continue
-                if r.status in (401, 403):
-                    raise UzumError(f"Uzum не принял ключ API (ошибка {r.status})")
+                if r.status == 401:
+                    raise UzumError("Uzum не принял ключ API (ошибка 401)")
+                if r.status == 403:
+                    raise Refused(f"Uzum не даёт ключу доступ: {refused_what(path)} (ошибка 403)")
                 if r.status >= 400:
                     raise UzumError(f"Uzum ответил ошибкой {r.status}")
                 return await r.json(content_type=None)
@@ -113,8 +135,14 @@ async def fetch_account(session, token: str) -> list[dict]:
 
     seller: dict[int, dict] = {}
     last = 0
+    no_fbs = False
     for _ in range(1000):
-        data = unwrap(await get(session, token, "/v3/fbs/sku/stocks", {"size": 100, "skuIdFrom": last}), "skuAmountList")
+        try:
+            data = unwrap(await get(session, token, "/v3/fbs/sku/stocks", {"size": 100, "skuIdFrom": last}),
+                          "skuAmountList")
+        except Refused:  # a cabinet that does not sell from its own shelf may be refused here
+            no_fbs, seller = True, {}
+            break
         items = (data or {}).get("skuAmountList") or []
         for item in items:
             seller[item["skuId"]] = item
@@ -124,8 +152,14 @@ async def fetch_account(session, token: str) -> list[dict]:
         last = newest
 
     rows = []
+    skipped, problem = {}, None
     for shop in shops or []:
-        products = await shop_products(session, token, shop["id"], "ru-RU")
+        try:
+            products = await shop_products(session, token, shop["id"], "ru-RU")
+        except Refused as e:  # one closed shop must not hide the others
+            skipped[shop["id"]] = clean(shop.get("name") or shop["id"], 80)
+            problem = e
+            continue
         uzbek = {}
         try:
             for product in await shop_products(session, token, shop["id"], "uz-UZ"):
@@ -158,7 +192,12 @@ async def fetch_account(session, token: str) -> list[dict]:
                         "listed": int("amount" in stock), "sku_title": str(stock.get("skuTitle") or ""),
                         "product_title": str(stock.get("productTitle") or ""),
                     })
-    return rows
+    if shops and len(skipped) == len(shops):
+        raise problem
+    notes = [f"магазин «{name}» пропущен, Uzum не даёт к нему доступ (403)" for name in skipped.values()]
+    if no_fbs and any(r["fbs"] for r in rows):
+        notes.append("Uzum не даёт ключу список FBS (403), цифры FBS взяты из карточек товаров")
+    return Stocks(rows, skipped, notes)
 
 
 def _status(value) -> str:
@@ -182,9 +221,14 @@ async def fetch_returns(session, token: str, known: dict) -> list[dict]:
     if isinstance(shops, dict):
         shops = shops.get("payload") or shops.get("shops") or []
     out = []
+    closed, problem = 0, None
     for shop in shops or []:
         for page in range(3):
-            items = _as_list(await get(session, token, f"/v1/shop/{shop['id']}/return", {"page": page, "size": 50}))
+            try:
+                items = _as_list(await get(session, token, f"/v1/shop/{shop['id']}/return", {"page": page, "size": 50}))
+            except Refused as e:
+                closed, problem = closed + 1, e
+                break
             for r in items:
                 status = _status(r.get("status"))
                 row = {"id": r["id"], "shop": clean(shop.get("name"), 80), "status": status,
@@ -202,6 +246,8 @@ async def fetch_returns(session, token: str, known: dict) -> list[dict]:
                 out.append(row)
             if len(items) < 50:
                 break
+    if shops and closed == len(shops):
+        raise problem
     return out
 
 
@@ -315,6 +361,7 @@ def _product_for(sklad: Sklad, row: dict) -> tuple[int | None, bool]:
 
 ACCEPTED = {"ACCEPTED", "COMPLETED"}
 CANCELED = {"CANCELED", "CANCELLED", "REJECTED", "DELETED"}
+NO_DATE_DAYS = 45
 LINK_DAYS = 14  # an invoice and our shipment of the same goods are this close in time
 
 
@@ -332,8 +379,12 @@ def parse_invoice(r: dict, shop: dict) -> dict:
     value = str(state.get("value") or r.get("status") or "").upper()
     canceled = value in CANCELED
     reserved = r.get("timeSlotReservation") or {}
-    slot = reserved.get("timeFrom") or ((reserved.get("timeSlots") or [{}])[0] or {}).get("timeFrom")
-    slot = int(slot // 1000 if slot > 10**11 else slot) if isinstance(slot, (int, float)) else 0
+    moment = reserved.get("timeFrom") or ((reserved.get("timeSlots") or [{}])[0] or {}).get("timeFrom")
+    slot = None  # Uzum said nothing: what we knew stays
+    if str(reserved.get("status") or "").upper() == "CANCELED":
+        slot = 0  # the booked date was given up
+    elif isinstance(moment, (int, float)):
+        slot = int(moment // 1000 if moment > 10**11 else moment)
     return {"slot": slot, "stock": clean((r.get("stock") or {}).get("title"), 120), "id": r["id"], "shop_id": shop["id"], "shop": clean(shop.get("name"), 80),
             "number": clean(shown_number(r.get("invoiceNumber") or r["id"]), 40), "status": value,
             "status_text": clean(state.get("text") or value, 80), "created": day(r.get("dateCreated")),
@@ -360,8 +411,13 @@ async def fetch_invoices(session, token: str, known: dict) -> list[dict]:
         shops = shops.get("payload") or shops.get("shops") or []
     out = []
     old_date = day(now() - 60 * 86400)
+    closed, problem = 0, None
     for shop in shops or []:
-        data = await get(session, token, f"/v1/shop/{shop['id']}/invoice", {"page": 0, "size": 50})
+        try:
+            data = await get(session, token, f"/v1/shop/{shop['id']}/invoice", {"page": 0, "size": 50})
+        except Refused as e:
+            closed, problem = closed + 1, e
+            continue
         for r in _as_list(data):
             row = parse_invoice(r, shop)
             before = known.get(row["id"])
@@ -373,6 +429,8 @@ async def fetch_invoices(session, token: str, known: dict) -> list[dict]:
                 row["items"] = invoice_items(await get(session, token, f"/v1/shop/{shop['id']}/invoice/products",
                                                        {"invoiceId": row["id"]}))
             out.append(row)
+    if shops and closed == len(shops):
+        raise problem
     return out
 
 
@@ -390,6 +448,16 @@ def invoice_state(row: dict) -> str:
     return "accepting" if accepting(row) else "waiting"
 
 
+def date_passed(row) -> bool:
+    """Uzum has not started on the goods and either the booked day is behind us or, with no day booked, the
+    invoice is old (the same 45 days as in the Uzum bot): the supply leaves the list."""
+    if invoice_state(row) != "waiting":
+        return False
+    if row["slot"]:
+        return day(row["slot"]) < today()
+    return bool(row["created"]) and row["created"] < day(now() - NO_DATE_DAYS * 86400)
+
+
 def invoice_list(sklad: Sklad, user: dict, limit: int = 300) -> list[dict]:
     """Supply invoices as the cabinet has them, newest first, with the goods inside."""
     need(user, 1)
@@ -405,7 +473,7 @@ def invoice_list(sklad: Sklad, user: dict, limit: int = 300) -> list[dict]:
                           "qty": i["qty"], "accepted": i["accepted"]})
         out.append({k: r[k] for k in ("id", "account", "shop", "number", "status_text", "created", "accepted_at",
                                       "total", "accepted", "doc_id", "shop_id", "slot", "stock")}
-                   | {"state": invoice_state(r), "items": items})
+                   | {"state": invoice_state(r), "past": date_passed(r), "items": items})
     return out
 
 
@@ -513,7 +581,7 @@ def apply_invoices(sklad: Sklad, account: str, rows: list[dict]) -> None:
                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    r["id"], account, r["shop_id"], r["shop"], r["number"], r["status"], r["status_text"], r["created"],
                    r["accepted_at"], r["total"], r["accepted"], items, r["done"], r["canceled"],
-                   (old or {}).get("doc_id"), announced, r.get("slot") or (old or {}).get("slot") or 0,
+                   (old or {}).get("doc_id"), announced, r["slot"] if r.get("slot") is not None else (old or {}).get("slot") or 0,
                    r.get("stock") or (old or {}).get("stock") or "")
 
         products = {r["sku_id"]: r["product_id"] for r in db.q("SELECT sku_id, product_id FROM uzum_skus")}
@@ -577,7 +645,8 @@ def apply(sklad: Sklad, account: str, rows: list[dict]) -> dict:
             db.run("UPDATE uzum_skus SET uz_title=?, variant=?, uz_title_uz=?, variant_uz=? WHERE sku_id=?",
                    row.get("uz_title", ""), row.get("variant", ""), row.get("uz_title_uz", ""),
                    row.get("variant_uz", ""), row["sku_id"])
-        for sku_id in old:  # no longer listed in this account
+        closed = getattr(rows, "skipped", ())
+        for sku_id in [k for k, r in old.items() if r["shop_id"] not in closed]:  # no longer listed in this account
             db.run("DELETE FROM uzum_skus WHERE sku_id=?", sku_id)
         if gone:
             text = "\n".join(f"• {name}" for name in gone[:20])
@@ -697,6 +766,7 @@ class UzumSync:
                         if (name, token) not in self.accounts:  # removed while it was loading
                             continue
                         result = apply(self.sklad, name, rows)
+                        errors += [f"{name}: {note}" for note in getattr(rows, "notes", [])]
                     except UzumError as e:
                         where = " (из настроек Railway, переменная UZUM_ACCOUNTS)" if (name, token) in self.env else ""
                         errors.append(f"{name}{where}: {e}")

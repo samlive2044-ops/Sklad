@@ -16,7 +16,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButto
 from . import excel
 from .core import STATUS_NAMES, TZ, Sklad, SkladError, today
 from .i18n import tr
-from .uzum import invoice_state
+from .uzum import date_passed, invoice_state
 
 log = logging.getLogger("bot")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
@@ -110,14 +110,18 @@ def invoice_shops(sklad: Sklad, account: str) -> list[dict]:
 
 
 def invoice_text(sklad: Sklad, account: str, shop_id: int, lang: str = "ru") -> str:
-    rows = sklad.db.q("SELECT * FROM uzum_invoices WHERE account=? AND shop_id=? ORDER BY created DESC, id DESC LIMIT 10",
+    rows = sklad.db.q("SELECT * FROM uzum_invoices WHERE account=? AND shop_id=? ORDER BY created DESC, id DESC",
                       account, shop_id)
+    rows = [r for r in rows if not date_passed(r)][:10]
     if not rows:
         return tr("В этом магазине накладных пока нет. Они загружаются из Uzum раз в 30 минут.", lang)
     out = [tr(f"ИП: {account}", lang), tr(f"Магазин: {rows[0]['shop']}", lang)]
     for r in rows:
         out.append("\n" + tr(MARKS[invoice_state(r)], lang))
         out.append(tr(f"Накладная №{r['number']}", lang) + (f" · {r['created']}" if r["created"] else ""))
+        if invoice_state(r) in ("waiting", "accepting"):
+            when = datetime.fromtimestamp(r["slot"], TZ).strftime("%d.%m.%Y %H:%M") if r["slot"] else ""
+            out.append(f"📅 {when}" if when else "📅 " + tr("Дата ещё не выбрана", lang))
         out.append(tr(f"План: {r['total']} шт", lang) + " · " + tr(f"Факт: {r['accepted']} шт", lang))
     return "\n".join(out)
 

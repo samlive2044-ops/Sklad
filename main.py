@@ -17,7 +17,7 @@ from aiohttp import web
 from app.core import Sklad
 from app.db import DB
 
-VERSION = "3.1"
+VERSION = "3.4"
 ROOT = Path(__file__).resolve().parent
 log = logging.getLogger("sklad")
 

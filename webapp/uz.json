@@ -738,7 +738,6 @@
  "Создать поставку в Uzum?": "Uzumga yetkazib berish yaratilsinmi?",
  "Здесь пусто. Проверьте, что в «Ещё» → «Кабинеты Uzum» добавлен ключ, и нажмите «Обновить из Uzum» в «Остатках».": "Bu yer bo‘sh. «Yana» → «Uzum kabinetlari» bo‘limida kalit qo‘shilganini tekshiring va «Qoldiqlar»da «Uzumdan yangilash»ni bosing.",
  "Товары в накладной:": "Yuk xatidagi tovarlar:",
- "Дата не выбрана": "Sana tanlanmagan",
  "сегодня": "bugun",
  "завтра": "ertaga",
  "через {} дн.": "{} kundan keyin",
@@ -786,5 +785,8 @@
  "Кабинет не подключён. В Railway → Variables добавьте UZUM_CABINETS = логин:пароль (несколько кабинетов через ;), затем Deploy.": "Kabinet ulanmagan. Railway → Variables’da UZUM_CABINETS = login:parol qo‘shing (bir nechta kabinet ; orqali), keyin Deploy.",
  "Uzum не пускает склад на этот сервер (защита сайта). Обходить защиту программа не будет. Создайте поставку в кабинете Uzum: она сама появится здесь.": "Uzum bu serverdan omborni kiritmayapti (sayt himoyasi). Dastur himoyani aylanib o‘tmaydi. Yetkazib berishni Uzum kabinetida yarating: u bu yerda o‘zi paydo bo‘ladi.",
  "Кабинет Uzum не отвечает. Попробуйте ещё раз через минуту": "Uzum kabineti javob bermayapti. Bir daqiqadan keyin qayta urinib ko‘ring",
- "Вход работает": "Kirish ishlayapti"
+ "Вход работает": "Kirish ishlayapti",
+ "{}: Uzum не даёт ключу доступ: {} (ошибка 403)": "{}: Uzum kalitga ruxsat bermayapti: {} (xato 403)",
+ "{}: магазин «{}» пропущен, Uzum не даёт к нему доступ (403)": "{}: «{}» do‘koni o‘tkazib yuborildi, Uzum unga ruxsat bermayapti (403)",
+ "Дата ещё не выбрана": "Sana hali tanlanmagan"
 }

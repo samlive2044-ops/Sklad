@@ -26,7 +26,7 @@ function supplyCard(i, redraw) {
   const soon = waiting(i) && left !== null && left <= 2;
   const [label, color] = STATE_TAG[i.state];
   return h("div", { class: "card supply" + (soon ? " soon" : "") },
-    h("div", { class: "head" }, h("b", { class: "when" }, i.slot ? slotText(i.slot) : "Дата не выбрана"),
+    h("div", { class: "head" }, h("b", { class: "when" }, i.slot ? slotText(i.slot) : "Дата ещё не выбрана"),
       h("span", { class: "tag " + (soon ? "red" : color) }, waiting(i) && left !== null ? leftText(left) : label)),
     h("p", null, "🏢 ", h("b", null, i.account), " · 🏬 ", i.shop),
     h("p", { class: "sub" }, [`Накладная №${i.number || "?"}`, label, i.stock && "📍 " + i.stock].filter(Boolean).join(" · ")),
@@ -42,7 +42,7 @@ function supplyCard(i, redraw) {
 async function invoicesPage() {
   const r = await api("/api/invoices");
   const inIp = (i) => !state.acc || (i.account === state.acc && (!state.shop || i.shop === state.shop));
-  const all = r.invoices.filter(inIp);
+  const all = r.invoices.filter((i) => inIp(i) && !i.past); // a passed date is not shown
   const open = all.filter(waiting).sort((a, b) => (a.slot || 9e12) - (b.slot || 9e12));
   const ahead = open.filter((i) => i.slot && daysLeft(i.slot) >= 0);
   const soon = ahead.filter((i) => daysLeft(i.slot) <= 4);
