@@ -17,6 +17,8 @@ from aiogram.utils.web_app import safe_parse_webapp_init_data
 from . import excel
 from .money import Money
 from .core import (CHANNELS, ROLE_NAMES, STATUS_NAMES, TYPES, Forbidden, Sklad, SkladError, as_int, need, today)
+from .uzum import invoice_list
+from .cabinet import NOT_SET, CabinetError
 
 log = logging.getLogger("web")
 STATIC = Path(__file__).resolve().parent.parent / "webapp"
@@ -32,7 +34,8 @@ def qr_rows(code: str) -> list[str]:
     return ["".join("1" if dot else "0" for dot in row) for row in matrix]
 
 
-def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name: str = "", uzum=None, data_dir=None) -> web.Application:
+def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name: str = "", uzum=None, data_dir=None,
+              cabinet=None) -> web.Application:
     secure = public_url.startswith("https://")
     money = Money(sklad)
     photos = Path(data_dir or ".") / "photos"
@@ -260,6 +263,58 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
             return web.json_response(money.movement(u, q.get("from", ""), q.get("to", "")))
         return web.json_response(money.purchase(u, q.get("days") or 45))
 
+    async def invoices(request):
+        return web.json_response({"invoices": invoice_list(sklad, request["user"]),
+                                  "uzum": uzum.status() if uzum else None})
+
+    def seller():
+        if not (cabinet and cabinet.enabled):
+            raise CabinetError(NOT_SET)
+        return cabinet
+
+    async def cabinet_shops(request):
+        ready = bool(cabinet and cabinet.enabled)
+        return web.json_response({"enabled": ready, "note": "" if ready else NOT_SET,
+                                  "shops": cabinet.shops() if ready else []})
+
+    async def cabinet_check(request):
+        return web.json_response({"results": await seller().check(request["user"])})
+
+    async def cabinet_groups(request):
+        return web.json_response({"groups": await seller().groups(request["user"], request.query.get("shop"))})
+
+    async def cabinet_skus(request):
+        q = request.query
+        return web.json_response(await seller().skus(request["user"], q.get("shop"), q.get("group", ""),
+                                                     q.get("q", ""), q.get("page", 0)))
+
+    async def cabinet_stocks(request):
+        d = await body(request)
+        return web.json_response({"stocks": await seller().stocks(request["user"], d.get("shop_id"), d.get("items"))})
+
+    async def cabinet_slots(request):
+        d = await body(request)
+        return web.json_response({"slots": await seller().slots(request["user"], d.get("shop_id"), d.get("items"),
+                                                                d.get("stock_id"))})
+
+    async def cabinet_create(request):
+        return web.json_response(await seller().create(request["user"], await body(request)))
+
+    async def cabinet_dates(request):
+        return web.json_response({"slots": await seller().dates(request["user"], request.query.get("id"))})
+
+    async def cabinet_set_date(request):
+        d = await body(request)
+        await seller().set_date(request["user"], d.get("id"), d.get("time_from"), str(d.get("token") or ""))
+        return web.json_response({"ok": True})
+
+    async def invoice_write_off(request):
+        d = await body(request)
+        if not cabinet:
+            raise SkladError("Uzum не подключён")
+        return web.json_response({"doc_id": cabinet.write_off(request["user"], d.get("id"), d.get("warehouse_id"),
+                                                              bool(d.get("add_missing")))})
+
     async def labels(request):
         items = sklad.labels(request["user"])
         for item in items:  # the same content as in Uzum's own label: the barcode number and nothing else
@@ -367,17 +422,24 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         """Downloads do not carry the Mini App header, so they get a short lived one time address."""
         data = await body(request)
         u = request["user"]
-        kind = data.get("kind") if data.get("kind") in ("template", "backup") else "stock"
+        kind = data.get("kind") if data.get("kind") in ("template", "backup", "act") else "stock"
+        if kind == "act":
+            number = as_int(data.get("id"), "Накладная", 1)
+            return web.json_response({"url": f"/download?k=act&id={number}&t={sklad.make_token(u['id'], kind, 300)}"})
         if kind == "backup":
             need(u, 3)
         token = sklad.make_token(u["id"], kind, 300)
         return web.json_response({"url": f"/download?k={kind}&t={token}"})
 
     async def download(request):
-        kind = request.query.get("k") if request.query.get("k") in ("template", "backup") else "stock"
+        kind = request.query.get("k") if request.query.get("k") in ("template", "backup", "act") else "stock"
         user = sklad.check_token(request.query.get("t", ""), kind, consume=True)
         if not user:
             return simple_page("<h1>Ссылка не действует</h1><p>Нажмите «Скачать» ещё раз.</p>")
+        if kind == "act":
+            pdf = await seller().act(user, request.query.get("id"))
+            return web.Response(body=pdf, headers={"Content-Type": "application/pdf",
+                                                   "Content-Disposition": 'attachment; filename="akt-otpravki.pdf"'})
         if kind == "backup":
             need(user, 3)
             copy = sklad.db.export(Path(data_dir or ".") / "backups")
@@ -406,6 +468,7 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         web.get("/static/app.css", page("app.css", "text/css")),
         web.get("/static/app.js", page("app.js", "application/javascript")),
         web.get("/static/extra.js", page("extra.js", "application/javascript")),
+        web.get("/static/invoice.js", page("invoice.js", "application/javascript")),
         web.get("/static/i18n.js", page("i18n.js", "application/javascript")), web.get("/static/uz.js", dictionary),
         web.post("/api/lang", language), web.post("/api/card-name", card_name),
         web.get("/sw.js", page("sw.js", "application/javascript")), web.get("/photo/{name}", photo),
@@ -419,7 +482,13 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         web.post("/api/logout", logout), web.get("/api/me", me), web.get("/k/{key}", permanent),
         web.get("/api/uzum/accounts", cabinets), web.post("/api/uzum/accounts", cabinet_add),
         web.post("/api/uzum/accounts/delete", cabinet_remove), web.get("/api/dashboard", dashboard),
-        web.get("/api/stock", stock), web.get("/api/docs", docs), web.post("/api/docs", doc_create),
+        web.get("/api/stock", stock), web.get("/api/invoices", invoices),
+        web.get("/api/cabinet/shops", cabinet_shops), web.post("/api/cabinet/check", cabinet_check),
+        web.get("/api/cabinet/groups", cabinet_groups), web.get("/api/cabinet/skus", cabinet_skus),
+        web.post("/api/cabinet/stocks", cabinet_stocks), web.post("/api/cabinet/slots", cabinet_slots),
+        web.post("/api/cabinet/create", cabinet_create), web.get("/api/cabinet/dates", cabinet_dates),
+        web.post("/api/cabinet/date", cabinet_set_date), web.post("/api/invoices/write-off", invoice_write_off),
+        web.get("/api/docs", docs), web.post("/api/docs", doc_create),
         web.post("/api/doc/act", doc_act), web.get("/api/product", product_card),
         web.post("/api/product", product_save), web.post("/api/product/archive", product_archive),
         web.post("/api/cell", cell), web.post("/api/uzum", uzum_sync),

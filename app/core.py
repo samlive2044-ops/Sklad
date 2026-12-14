@@ -417,6 +417,11 @@ class Sklad:
         shops: dict[int, list[str]] = {}
         for r in self.db.q("SELECT DISTINCT product_id, shop FROM uzum_skus ORDER BY shop"):
             shops.setdefault(r["product_id"], []).append(r["shop"])
+        by_shop: dict[int, list] = {}  # [IP, shop, FBO, FBS, sold] so the screen can show one IP or one shop
+        for r in self.db.q("SELECT product_id, account, shop, SUM(fbo) fbo, SUM(fbs) fbs, SUM(sold30) sold FROM uzum_skus "
+                           "GROUP BY product_id, account, shop ORDER BY account, shop"):
+            by_shop.setdefault(r["product_id"], []).append(
+                [r["account"], r["shop"], r["fbo"], r["fbs"], r["sold"] or 0])
         cells: dict[int, list[str]] = {}
         f, a = where("warehouse_id")
         for r in self.db.q(f"SELECT * FROM cells WHERE cell<>''{f} ORDER BY warehouse_id", *a):
@@ -459,7 +464,7 @@ class Sklad:
             row = {
                 "id": pid, "name": p["name"], "article": p["article"], "barcode": p["barcode"],
                 "image": f"/photo/{p['photo']}" if p["photo"] else picture(images.get(pid)),
-                "shops": shops.get(pid, []), "sold": max(sold, 0), "sales_known": sales_known,
+                "shops": shops.get(pid, []), "uz": by_shop.get(pid, []), "sold": max(sold, 0), "sales_known": sales_known,
                 **names(pid),
                 "category": p["category"], "min_qty": p["min_qty"], "cell": ", ".join(cells.get(pid, [])),
                 "good": have, "reserve": res, "available": have - res, "inbound": coming,

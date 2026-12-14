@@ -165,7 +165,7 @@ function cabinetForm() {
 const REPORTS = { uzum: "Продажи Uzum", purchase: "Что заказать", movement: "Мой склад: приход и расход", profit: "Прибыль не с Uzum" };
 const ABOUT = {
   uzum: "Что лежит на Uzum и что продалось за последние 30 дней, по вашим магазинам.",
-  purchase: "Какие товары кончатся раньше, чем через указанное число дней, и сколько штук заказать. Считается по продажам за 30 дней.",
+  purchase: "Какие товары кончатся раньше, чем через указанное число дней, и сколько штук заказать. Считается по продажам за 30 дней. «Всего есть» = у вас + на складе Uzum + едет к вам. Числа Uzum берутся из кабинета сами, поэтому они есть, даже если вы ничего не вносили.",
   movement: "Сколько товара пришло на ваш склад и ушло с него. Появится после первых операций «Приход / расход».",
   profit: "Только ваши отгрузки не на Uzum (OLX, клиенты), у которых внесены цены. Прибыль на Uzum смотрите в Uzum-боте.",
 };
@@ -179,6 +179,11 @@ async function reportsPage() {
     try {
       const q = new URLSearchParams({ kind, from: from.value, to: to.value, days: days.value || 45 });
       const r = await api("/api/report?" + q);
+      const inIp = (uz) => !state.acc || (uz || []).some(mine);
+      if (kind === "uzum" && state.acc) {
+        const keep = (x) => x.account === state.acc && (!state.shop || x.shop === state.shop);
+        r.shops = r.shops.filter(keep); r.top = r.top.filter(keep);
+      }
       if (kind === "uzum") out.replaceChildren(...[
         !r.shops.length ? h("div", { class: "card empty" }, "Сначала добавьте кабинет Uzum: «Ещё» → «Кабинеты Uzum».") : null,
         r.shops.length && !r.loaded ? h("div", { class: "card empty" }, "Продажи ещё не загружены. Откройте «Остатки» и нажмите «Обновить из Uzum».") : null,
@@ -190,8 +195,8 @@ async function reportsPage() {
           r.top.map((x) => [named(x.image, x.title, x.shop), x.sold, x.fbo + x.fbs, x.days]), "") : null].filter(Boolean));
       else if (kind === "movement") out.replaceChildren(table(["Товар", "Было", "Пришло", "Ушло", "Стало"],
         r.rows.map((x) => [x.name, x.start_qty, x.came, x.left_qty, x.end_qty]), "За этот период на вашем складе ничего не приходило и не уходило."));
-      else if (kind === "purchase") out.replaceChildren(table(["Товар", "Продано за 30 дней", "Есть и едет", "Заказать"],
-        r.rows.map((x) => [named(x.image, x.name), x.per_month, x.have, x.order]),
+      else if (kind === "purchase") out.replaceChildren(table(["Товар", "Продано за 30 дней", "У вас", "На Uzum", "Едет к вам", "Всего есть", "Заказать"],
+        r.rows.filter((x) => inIp(x.uz)).map((x) => [named(x.image, x.name), x.per_month, x.own, x.fbo, x.inbound, x.have, x.order]),
         "Заказывать нечего: по продажам за 30 дней запаса хватает."));
       else out.replaceChildren(...[
         h("div", { class: "kpis" }, kpiBox("Выручка", r.revenue), kpiBox("Себестоимость", r.cost),
@@ -206,6 +211,7 @@ async function reportsPage() {
   await load();
   return [h("div", { class: "head" }, h("h1", null, "Отчёты")), h("div", { class: "actions" }, tabs),
     h("p", { class: "sub" }, ABOUT[kind]),
+    ["uzum", "purchase"].includes(kind) ? ipPicker(render) : null,
     kind === "purchase" ? field("На сколько дней нужен запас", days)
       : kind === "uzum" ? null : h("div", { class: "row dates" }, field("С даты", from), field("По дату", to)),
     out].filter(Boolean);

@@ -204,9 +204,9 @@ class Money:
         """What lies in Uzum and what was sold in 30 days, by shop and by SKU."""
         need(user, 2)
         shops = self.db.q(
-            "SELECT shop, COUNT(*) skus, COALESCE(SUM(fbo),0) fbo, COALESCE(SUM(fbs),0) fbs, SUM(sold30) sold, "
-            "SUM(CASE WHEN fbo+fbs<=0 THEN 1 ELSE 0 END) empty FROM uzum_skus GROUP BY shop ORDER BY shop")
-        top = self.db.q("SELECT title, shop, image, sold30 sold, fbo, fbs FROM uzum_skus WHERE sold30>0 "
+            "SELECT account, shop, COUNT(*) skus, COALESCE(SUM(fbo),0) fbo, COALESCE(SUM(fbs),0) fbs, SUM(sold30) sold, "
+            "SUM(CASE WHEN fbo+fbs<=0 THEN 1 ELSE 0 END) empty FROM uzum_skus GROUP BY account, shop ORDER BY account, shop")
+        top = self.db.q("SELECT title, account, shop, image, sold30 sold, fbo, fbs FROM uzum_skus WHERE sold30>0 "
                         "ORDER BY sold30 DESC, title LIMIT 100")
         for r in top:
             r["image"] = picture(r["image"])
@@ -231,5 +231,6 @@ class Money:
             have = own + r["inbound"] + r["fbo"]
             if want > have:
                 rows.append({"name": r["name"], "article": r["article"], "image": r["image"], "per_month": month,
+                             "own": own, "fbo": r["fbo"], "inbound": r["inbound"], "uz": r["uz"],
                              "have": have, "order": want - have})
         return {"days": days, "rows": sorted(rows, key=lambda r: -r["order"])}

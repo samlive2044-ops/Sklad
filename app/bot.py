@@ -16,6 +16,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButto
 from . import excel
 from .core import STATUS_NAMES, TZ, Sklad, SkladError, today
 from .i18n import tr
+from .uzum import invoice_state
 
 log = logging.getLogger("bot")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
@@ -23,8 +24,8 @@ HELP = "Пользуйтесь кнопками внизу. Чтобы найт�
 # the buttons under the message field; the text of a pressed button comes back as a message
 BUTTONS = {"app": "📦 Склад", "find": "🔍 Найти товар", "low": "⚠️ Заканчивается", "returns": "↩️ Возвраты",
            "tasks": "📋 Задания", "transit": "🚚 В пути", "summary": "📊 Сводка", "site": "🔗 Ссылка на сайт",
-           "uzum": "🟣 Кабинеты Uzum"}
-ROWS = (("app", "find"), ("tasks", "returns"), ("low", "transit"), ("summary", "site"))
+           "uzum": "🟣 Кабинеты Uzum", "invoices": "🧾 Накладные"}
+ROWS = (("app", "find"), ("invoices", "tasks"), ("returns", "low"), ("transit", "summary"), ("site",))
 SWITCH = {"ru": "🌐 O‘zbekcha", "uz": "🌐 Русский"}
 PRESSED = {tr(label, lang): key for key, label in BUTTONS.items() for lang in ("ru", "uz")}
 PRESSED.update({label: "lang" for label in SWITCH.values()})
@@ -91,6 +92,33 @@ def stock_lines(rows: list[dict], lang: str = "ru") -> str:
                  tr(f"брак {r['defect']}", lang) if r["defect"] else "",
                  tr(f"ячейка {r['cell']}", lang) if r["cell"] else ""]
         out.append(f"• {r['name']}: {r['good']} {'dona' if uz else 'шт'}" + "".join(f", {e}" for e in extra if e))
+    return "\n".join(out)
+
+
+MARKS = {"waiting": "🟠 Ждёт приёмки", "accepting": "🟠 Uzum принимает", "done": "✅ Принята",
+         "short": "⚠️ Принята не полностью", "canceled": "❌ Отменена"}
+
+
+def invoice_accounts(sklad: Sklad) -> list[str]:
+    return [r["account"] for r in sklad.db.q(
+        "SELECT account FROM uzum_skus UNION SELECT account FROM uzum_invoices ORDER BY account")]
+
+
+def invoice_shops(sklad: Sklad, account: str) -> list[dict]:
+    return sklad.db.q("SELECT shop_id, shop FROM uzum_invoices WHERE account=? "
+                      "UNION SELECT shop_id, shop FROM uzum_skus WHERE account=? ORDER BY shop", account, account)
+
+
+def invoice_text(sklad: Sklad, account: str, shop_id: int, lang: str = "ru") -> str:
+    rows = sklad.db.q("SELECT * FROM uzum_invoices WHERE account=? AND shop_id=? ORDER BY created DESC, id DESC LIMIT 10",
+                      account, shop_id)
+    if not rows:
+        return tr("В этом магазине накладных пока нет. Они загружаются из Uzum раз в 30 минут.", lang)
+    out = [tr(f"ИП: {account}", lang), tr(f"Магазин: {rows[0]['shop']}", lang)]
+    for r in rows:
+        out.append("\n" + tr(MARKS[invoice_state(r)], lang))
+        out.append(tr(f"Накладная №{r['number']}", lang) + (f" · {r['created']}" if r["created"] else ""))
+        out.append(tr(f"План: {r['total']} шт", lang) + " · " + tr(f"Факт: {r['accepted']} шт", lang))
     return "\n".join(out)
 
 
@@ -202,6 +230,12 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
         elif key == "app":
             button = open_keyboard(user.get("lang") or "ru")
             await reply(message, "Нажмите кнопку, чтобы открыть склад." if button else NO_ADDRESS, reply_markup=button)
+        elif key == "invoices":
+            accounts = invoice_accounts(sklad)
+            if not accounts:
+                return await reply(message, "Сначала добавьте кабинет Uzum: Ещё → Кабинеты Uzum")
+            await reply(message, "Выберите ИП", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=name, callback_data=f"nk:{n}")] for n, name in enumerate(accounts)]))
         elif key == "find":
             await reply(message, "Напишите часть названия, артикул или штрихкод.")
         elif key == "uzum":
@@ -239,6 +273,31 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
             return
         await state.clear()
         await show_cabinets(message, user)
+
+    @router.callback_query(F.data.startswith("nk:"))
+    async def invoices_pressed(call: CallbackQuery):
+        user = sklad.user_by_tg(call.from_user.id)
+        if not user or not call.message:
+            return await call.answer()
+        lang = user.get("lang") or "ru"
+        parts = call.data.split(":")
+        accounts = invoice_accounts(sklad)
+        if int(parts[1]) >= len(accounts):
+            return await call.answer(tr("Список изменился, нажмите «Накладные» ещё раз", lang))
+        account = accounts[int(parts[1])]
+        if len(parts) == 2:
+            await call.message.answer(tr(f"ИП: {account}", lang), reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=s["shop"], callback_data=f"nk:{parts[1]}:{s['shop_id']}")]
+                for s in invoice_shops(sklad, account)]))
+        else:
+            texts = list(chunks(invoice_text(sklad, account, int(parts[2]), lang)))
+            create = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                text=tr("➕ Создать поставку", lang), web_app=WebAppInfo(url=f"{public_url.rstrip('/')}/?invoice={int(parts[2])}"))]]
+            ) if public_url.startswith("https://") else None
+            for n, part in enumerate(texts):
+                await call.message.answer(part, link_preview_options=NO_PREVIEW,
+                                          reply_markup=create if n == len(texts) - 1 else None)
+        await call.answer()
 
     @router.callback_query(F.data.startswith("uz:"))
     async def cabinet_button(callback: CallbackQuery, state: FSMContext):

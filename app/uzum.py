@@ -13,7 +13,7 @@ from datetime import datetime
 
 import aiohttp
 
-from .core import Sklad, SkladError, as_int, clean, day, need, now, picture
+from .core import Sklad, SkladError, as_int, clean, day, need, now, picture, sku_code
 
 BASE = "https://api-seller.uzum.uz/api/seller-openapi"
 log = logging.getLogger("uzum")
@@ -331,7 +331,10 @@ def parse_invoice(r: dict, shop: dict) -> dict:
     state = r.get("invoiceStatus") or {}
     value = str(state.get("value") or r.get("status") or "").upper()
     canceled = value in CANCELED
-    return {"id": r["id"], "shop_id": shop["id"], "shop": clean(shop.get("name"), 80),
+    reserved = r.get("timeSlotReservation") or {}
+    slot = reserved.get("timeFrom") or ((reserved.get("timeSlots") or [{}])[0] or {}).get("timeFrom")
+    slot = int(slot // 1000 if slot > 10**11 else slot) if isinstance(slot, (int, float)) else 0
+    return {"slot": slot, "stock": clean((r.get("stock") or {}).get("title"), 120), "id": r["id"], "shop_id": shop["id"], "shop": clean(shop.get("name"), 80),
             "number": clean(shown_number(r.get("invoiceNumber") or r["id"]), 40), "status": value,
             "status_text": clean(state.get("text") or value, 80), "created": day(r.get("dateCreated")),
             "accepted_at": day(r.get("dateAccepted")), "total": int(r.get("totalToStock") or 0),
@@ -377,6 +380,33 @@ def accepting(row: dict) -> bool:
     """The warehouse has started to count the goods."""
     text = f"{row['status_text']} {row['status']}".lower()
     return not row["done"] and (row["accepted"] > 0 or any(w in text for w in ("приемк", "приёмк", "accept", "receiv")))
+
+
+def invoice_state(row: dict) -> str:
+    if row["canceled"]:
+        return "canceled"
+    if row["done"]:
+        return "short" if row["accepted"] < row["total"] else "done"
+    return "accepting" if accepting(row) else "waiting"
+
+
+def invoice_list(sklad: Sklad, user: dict, limit: int = 300) -> list[dict]:
+    """Supply invoices as the cabinet has them, newest first, with the goods inside."""
+    need(user, 1)
+    db = sklad.db
+    skus = {r["sku_id"]: r for r in db.q("SELECT sku_id, title, sku_title, uz_sku, barcode, image FROM uzum_skus")}
+    out = []
+    for r in db.q("SELECT * FROM uzum_invoices ORDER BY created DESC, id DESC LIMIT ?", limit):
+        items = []
+        for i in json.loads(r["items"] or "[]"):
+            sku = skus.get(i["sku_id"], {})
+            items.append({"name": (sku_code(sku) if sku else "") or sku.get("title") or i["title"],
+                          "barcode": sku.get("barcode") or "", "image": picture(sku.get("image")),
+                          "qty": i["qty"], "accepted": i["accepted"]})
+        out.append({k: r[k] for k in ("id", "account", "shop", "number", "status_text", "created", "accepted_at",
+                                      "total", "accepted", "doc_id", "shop_id", "slot", "stock")}
+                   | {"state": invoice_state(r), "items": items})
+    return out
 
 
 def _days_apart(first: str, second: str) -> int:
@@ -435,7 +465,7 @@ def _plan_fact(sklad: Sklad, inv: dict, closed: bool) -> str:
     db = sklad.db
     short = inv["total"] - inv["accepted"]
     head = (f"⚠️ Uzum принял не всё: не хватает {short} шт" if short > 0 else "✅ Uzum принял накладную")
-    lines = [head, f"Накладная №{inv['number']}", f"Магазин: {inv['shop']}"]
+    lines = [head, f"Накладная №{inv['number']}", f"ИП: {inv['account']}", f"Магазин: {inv['shop']}"]
     if inv["doc_id"]:
         d = db.one("SELECT comment FROM docs WHERE id=?", inv["doc_id"])
         lines.append(f"Отгрузка со склада №{inv['doc_id']}" + (f" · {d['comment']}" if d and d["comment"] else ""))
@@ -465,14 +495,26 @@ def apply_invoices(sklad: Sklad, account: str, rows: list[dict]) -> None:
         first = not db.setting(f"invoices_from:{account}")
         for r in rows:
             old = db.one("SELECT * FROM uzum_invoices WHERE id=?", r["id"])
+            # the same supply remembered at the moment it was created here, under another id
+            twin = db.one("SELECT * FROM uzum_invoices WHERE shop_id=? AND number=? AND number<>'' AND id<>?",
+                          r["shop_id"], r["number"], r["id"])
+            if twin and not old:
+                db.run("DELETE FROM uzum_invoices WHERE id=?", twin["id"])
+                old = twin
             items = json.dumps(r["items"], ensure_ascii=False) if r["items"] is not None else (old or {}).get("items", "[]")
             # finished before the program ever looked: only remembered
             announced = old["announced"] if old else ("old" if first and r["done"] else "")
+            if not old and not first and not r["done"] and not r["canceled"] and not accepting(r):
+                sklad.notify(f"🧾 Новая накладная в Uzum\nНакладная №{r['number']}\nИП: {account}\n"
+                             f"Магазин: {r['shop']}\nВ накладной: {r['total']} шт", "accept")
+                announced = "new"
             db.run("INSERT OR REPLACE INTO uzum_invoices(id,account,shop_id,shop,number,status,status_text,created,"
-                   "accepted_at,total,accepted,items,done,canceled,doc_id,announced) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   "accepted_at,total,accepted,items,done,canceled,doc_id,announced,slot,stock) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    r["id"], account, r["shop_id"], r["shop"], r["number"], r["status"], r["status_text"], r["created"],
                    r["accepted_at"], r["total"], r["accepted"], items, r["done"], r["canceled"],
-                   (old or {}).get("doc_id"), announced)
+                   (old or {}).get("doc_id"), announced, r.get("slot") or (old or {}).get("slot") or 0,
+                   r.get("stock") or (old or {}).get("stock") or "")
 
         products = {r["sku_id"]: r["product_id"] for r in db.q("SELECT sku_id, product_id FROM uzum_skus")}
         for inv in db.q("SELECT * FROM uzum_invoices WHERE account=? AND doc_id IS NULL AND canceled=0 "
@@ -495,7 +537,7 @@ def apply_invoices(sklad: Sklad, account: str, rows: list[dict]) -> None:
                 sklad.notify(_plan_fact(sklad, inv, closed), "accept")
                 mark = "done"
             elif accepting(inv) and inv["announced"] != "accepting":
-                sklad.notify(f"📥 Uzum начал приёмку\nНакладная №{inv['number']}\nМагазин: {inv['shop']}\n"
+                sklad.notify(f"📥 Uzum начал приёмку\nНакладная №{inv['number']}\nИП: {account}\nМагазин: {inv['shop']}\n"
                              f"В накладной: {inv['total']} шт", "accept")
                 mark = "accepting"
             else:

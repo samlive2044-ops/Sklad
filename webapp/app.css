@@ -88,6 +88,7 @@ dialog::backdrop{background:#0f172a80}
 .item>img,.item>.noimg{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:8px;background:#f1f5f9}
 .item b{font-size:13px;line-height:1.3;overflow-wrap:anywhere}
 .chips{display:flex;flex-wrap:wrap;gap:4px}
+.picker{display:flex;flex-direction:column;gap:8px;margin-bottom:12px}a.btn{display:inline-flex;align-items:center;text-decoration:none}
 .noimg{display:flex;align-items:center;justify-content:center;color:var(--muted);font-weight:700;font-size:28px;background:#f1f5f9}
 .thumb.noimg{font-size:16px}
 .badge{position:absolute;top:12px;right:12px;background:var(--green);color:#fff;border-radius:99px;padding:2px 9px;font-weight:700}
@@ -133,3 +134,9 @@ dialog::backdrop{background:#0f172a80}
 @media(max-width:600px){.lrow{grid-template-columns:48px minmax(0,1fr) 84px}.lcode{grid-column:2/-1;grid-row:2}}
 @media(max-width:800px){.banner{margin:0}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+.btn.wide{display:block;width:100%;min-height:48px;margin:12px 0;font-weight:700}
+.card.supply.soon{border-color:var(--red)}.supply .head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}.supply .when{font-size:17px}.supply p{margin:4px 0}.supply .actions{margin-top:8px}
+.goods summary{display:flex;align-items:center;gap:10px;min-height:52px;cursor:pointer}.thumbs{display:flex;gap:4px}
+.sku-pick .what{display:flex;gap:10px;align-items:flex-start}.sku-pick .what>div{min-width:0;overflow-wrap:anywhere}
+.card .line.amounts,.sku-pick .line{grid-template-columns:1fr 1fr;border:0;padding:0}
+label.check{display:flex;gap:8px;align-items:center;min-height:44px;font-size:14px;color:var(--ink)}label.check input{width:20px;height:20px;flex:none}

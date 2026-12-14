@@ -1,0 +1,224 @@
+"use strict";
+// Supplies to the Uzum warehouse: the list, a new supply step by step, its date and the act.
+
+const TASHKENT = "Asia/Tashkent";
+const dayNumber = (seconds) => Math.floor((seconds + 5 * 3600) / 86400); // Tashkent has no summer time
+const slotText = (seconds) => new Date(seconds * 1000).toLocaleString("ru-RU",
+  { timeZone: TASHKENT, day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+const shortDay = (seconds) => new Date(seconds * 1000).toLocaleDateString("ru-RU", { timeZone: TASHKENT, day: "2-digit", month: "2-digit" });
+const daysLeft = (seconds) => dayNumber(seconds) - dayNumber(Date.now() / 1000);
+const leftText = (n) => (n === 0 ? "сегодня" : n === 1 ? "завтра" : n > 1 ? `через ${n} дн.` : "дата прошла");
+
+const STATE_TAG = { waiting: ["Ждёт приёмки", "amber"], accepting: ["Uzum принимает", "amber"], done: ["Принята", "green"],
+  short: ["Принята не полностью", "red"], canceled: ["Отменена", ""] };
+const waiting = (i) => i.state === "waiting" || i.state === "accepting";
+
+function supplyGoods(i) {
+  if (!i.items.length) return h("p", { class: "sub" }, "Состав накладной ещё не загружен.");
+  return h("details", { class: "goods" },
+    h("summary", null, h("span", { class: "thumbs" }, i.items.slice(0, 4).map((x) => thumb(x.image, x.name, "thumb"))),
+      h("span", null, "Товары в накладной: ", h("b", null, i.items.length))),
+    table(["Товар", "Штрихкод", "План", "Факт"], i.items.map((x) => [named(x.image, x.name), x.barcode, x.qty, x.accepted]), ""));
+}
+
+function supplyCard(i, redraw) {
+  const left = i.slot ? daysLeft(i.slot) : null;
+  const soon = waiting(i) && left !== null && left <= 2;
+  const [label, color] = STATE_TAG[i.state];
+  return h("div", { class: "card supply" + (soon ? " soon" : "") },
+    h("div", { class: "head" }, h("b", { class: "when" }, i.slot ? slotText(i.slot) : "Дата не выбрана"),
+      h("span", { class: "tag " + (soon ? "red" : color) }, waiting(i) && left !== null ? leftText(left) : label)),
+    h("p", null, "🏢 ", h("b", null, i.account), " · 🏬 ", i.shop),
+    h("p", { class: "sub" }, [`Накладная №${i.number || "?"}`, label, i.stock && "📍 " + i.stock].filter(Boolean).join(" · ")),
+    h("p", null, "📦 ", h("b", null, `${num(i.total)} шт`), i.accepted ? ` · принято ${num(i.accepted)}` : ""),
+    supplyGoods(i),
+    h("p", { class: "sub" }, i.doc_id ? `Со склада списано: отгрузка №${i.doc_id}` : i.state === "canceled" ? "" : "Со склада ещё не списано."),
+    h("div", { class: "actions" },
+      waiting(i) ? h("button", { class: "btn", type: "button", onclick: () => dateForm(i, redraw) }, "🕒 Изменить дату") : null,
+      i.state !== "canceled" ? h("button", { class: "btn", type: "button", onclick: () => download("act", i.id) }, "📄 Акт отправки") : null,
+      !i.doc_id && i.state !== "canceled" ? h("button", { class: "btn primary", type: "button", onclick: () => writeOffForm(i) }, "📤 Списать со склада") : null));
+}
+
+async function invoicesPage() {
+  const r = await api("/api/invoices");
+  const inIp = (i) => !state.acc || (i.account === state.acc && (!state.shop || i.shop === state.shop));
+  const all = r.invoices.filter(inIp);
+  const open = all.filter(waiting).sort((a, b) => (a.slot || 9e12) - (b.slot || 9e12));
+  const ahead = open.filter((i) => i.slot && daysLeft(i.slot) >= 0);
+  const soon = ahead.filter((i) => daysLeft(i.slot) <= 4);
+  const tab = (id, label) => h("button", { type: "button", class: "btn" + (state.inv === id ? " primary" : ""),
+    "aria-pressed": String(state.inv === id), onclick: () => { state.inv = id; render(); } }, label);
+  let list;
+  if (state.inv === "done") list = all.filter((i) => !waiting(i)).map((i) => supplyCard(i, render));
+  else if (state.inv === "shops") {
+    const groups = new Map();
+    for (const i of open) {
+      const key = `${i.account} · ${i.shop}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(i);
+    }
+    list = [...groups].sort((a, b) => a[0].localeCompare(b[0], "ru"))
+      .flatMap(([name, items]) => [h("h2", null, name), ...items.map((i) => supplyCard(i, render))]);
+  } else list = open.map((i) => supplyCard(i, render));
+  return [
+    h("div", { class: "head" }, h("h1", null, "Поставки на склад")),
+    ipPicker(render),
+    h("div", { class: "kpis" },
+      h("div", { class: "kpi" }, h("span", null, "📅 Ближайшая"), h("strong", null, ahead.length ? shortDay(ahead[0].slot) : "—"),
+        ahead.length ? h("span", null, `${leftText(daysLeft(ahead[0].slot))} · ${ahead[0].shop}`) : null),
+      h("div", { class: "kpi" }, h("span", null, "🔥 В ближайшие 4 дн."), h("strong", null, num(soon.length)),
+        h("span", null, `${num(soon.reduce((s, i) => s + i.total, 0))} шт`))),
+    h("div", { class: "actions" }, tab("date", "По дате"), tab("shops", "По ИП и магазинам"), tab("done", "Принятые")),
+    h("button", { class: "btn primary wide", type: "button", onclick: () => newSupply() }, "➕ Создать поставку в Uzum"),
+    r.uzum?.error ? h("div", { class: "error" }, r.uzum.error) : null,
+    ...(list.length ? list : [h("div", { class: "card empty" },
+      "Здесь пусто. Проверьте, что в «Ещё» → «Кабинеты Uzum» добавлен ключ, и нажмите «Обновить из Uzum» в «Остатках».")]),
+  ];
+}
+
+// ---------------------------------------------------------------- a new supply: goods, then warehouse and date
+async function newSupply(wantShop) {
+  let info;
+  try { info = await request("/api/cabinet/shops"); } catch (e) { return toast(e.message); }
+  if (!info.enabled) return openDialog("Создать поставку в Uzum", h("p", null, info.note));
+  if (!info.shops.length) return openDialog("Создать поставку в Uzum", h("p", null, "Магазинов пока нет. Нажмите «Обновить из Uzum»."));
+  const chosen = new Map(), body = h("div"), list = h("div"), total = h("p");
+  const start = info.shops.find((s) => s.shop_id === wantShop) ||
+    info.shops.find((s) => (!state.acc || s.account === state.acc) && (!state.shop || s.shop === state.shop)) || info.shops[0];
+  const shop = select(info.shops.map((s) => [String(s.shop_id), `${s.account} · ${s.shop}`]), String(start.shop_id),
+    () => { chosen.clear(); search.value = ""; openShop(); });
+  const group = h("select", { onchange: () => { chosen.clear(); load(true); } });
+  const groupBox = field("Габарит товаров", group);
+  const search = h("input", { type: "search", placeholder: "Название, SKU, штрихкод" });
+  let timer, page = 0, asked = 0;
+  search.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => load(true), 400); });
+  const count = () => {
+    const pieces = [...chosen.values()].reduce((s, c) => s + c.qty, 0);
+    total.textContent = `Выбрано SKU: ${chosen.size}, штук: ${num(pieces)}`;
+  };
+  const skuRow = (x) => {
+    const had = chosen.get(x.id);
+    const qty = h("input", { type: "number", min: "0", inputmode: "numeric", value: had ? had.qty : "", placeholder: "0" });
+    const price = h("input", { type: "number", min: "1", inputmode: "numeric", value: had ? had.price : x.price || "" });
+    const change = () => {
+      const n = Math.floor(Number(qty.value));
+      if (n > 0) chosen.set(x.id, { id: x.id, qty: n, price: Number(price.value), name: x.sku || x.title }); else chosen.delete(x.id);
+      count();
+    };
+    qty.addEventListener("input", change); price.addEventListener("input", change);
+    return h("div", { class: "card sku-pick" },
+      h("div", { class: "what" }, thumb(x.image, x.title, "thumb"), h("div", null, h("b", null, x.sku || x.title),
+        h("span", { class: "sub" }, [x.title, x.chars, x.barcode].filter(Boolean).join(" · ")),
+        h("span", { class: "sub" }, [x.ours === null ? null : `у вас на складе ${num(x.ours)}`,
+          x.stock === null || x.stock === undefined ? null : `на Uzum ${num(x.stock)}`,
+          x.advice ? `Uzum советует ${num(x.advice)}` : null].filter(Boolean).join(" · ")))),
+      h("div", { class: "line" }, field("Количество", qty), field("Цена закупки", price)));
+  };
+  async function load(fresh) {
+    const mineAsk = ++asked;
+    page = fresh ? 0 : page + 1;
+    if (fresh) list.replaceChildren(h("p", { class: "sub" }, "Загружаю из кабинета Uzum…"));
+    try {
+      const q = new URLSearchParams({ shop: shop.value, group: group.value, q: search.value.trim(), page });
+      const r = await request("/api/cabinet/skus?" + q);
+      if (mineAsk !== asked) return;
+      if (fresh) list.replaceChildren(); else list.lastChild?.remove();
+      list.append(...r.rows.map(skuRow));
+      if (fresh && !r.rows.length) list.append(h("p", { class: "sub" }, "Ничего не найдено."));
+      list.append(r.more ? h("button", { class: "btn", type: "button", onclick: () => load(false) }, "Показать ещё") : h("span"));
+    } catch (e) { if (mineAsk === asked) list.replaceChildren(h("div", { class: "error" }, e.message)); }
+    count();
+  }
+  async function openShop() {
+    list.replaceChildren(h("p", { class: "sub" }, "Загружаю из кабинета Uzum…"));
+    group.replaceChildren(); groupBox.hidden = true;
+    try {
+      const { groups } = await request("/api/cabinet/groups?shop=" + shop.value);
+      group.replaceChildren(...groups.map((g) => h("option", { value: g.value }, g.label)));
+      groupBox.hidden = groups.length < 2;
+      await load(true);
+    } catch (e) {
+      list.replaceChildren(h("div", { class: "error" }, e.message),
+        atLeast("owner") ? submit("Проверить вход в кабинет", async () => {
+          const r = await api("/api/cabinet/check", {});
+          toast(r.results.map((x) => `${x.login}: ${x.message}`).join("\n"));
+        }, "btn") : h("span"));
+    }
+  }
+  const stepGoods = () => body.replaceChildren(field("ИП и магазин", shop), groupBox, field("Поиск товара", search), list, total,
+    submit("Дальше: склад и дата", async () => {
+      if (!chosen.size) throw new Error("Впишите количество хотя бы у одного товара");
+      await stepDate();
+    }));
+  async function stepDate() {
+    const items = [...chosen.values()].map((c) => ({ id: c.id, qty: c.qty, price: c.price }));
+    const shopId = Number(shop.value);
+    const { stocks } = await api("/api/cabinet/stocks", { shop_id: shopId, items });
+    if (!stocks.length) throw new Error("Uzum не предложил ни одного склада для этих товаров");
+    const stock = select(stocks.map((s) => [String(s.id), [s.title, s.address].filter(Boolean).join(", ")]), String(stocks[0].id), () => dates());
+    const slot = h("select"), token = uid();
+    const wh = select(state.me.warehouses.map((w) => [String(w.id), w.name]), String(state.warehouse || state.me.warehouses[0].id));
+    const off = h("input", { type: "checkbox" }), fill = h("input", { type: "checkbox" });
+    off.checked = true;
+    const comment = h("input", { maxlength: "200", placeholder: "например, 5 коробок" });
+    async function dates() {
+      slot.replaceChildren(h("option", { value: "" }, "Загружаю даты…"));
+      try {
+        const { slots } = await api("/api/cabinet/slots", { shop_id: shopId, items, stock_id: stock.value });
+        slot.replaceChildren(...(slots.length ? slots.map((s) => h("option", { value: s.from }, `${s.date} ${s.time}`))
+          : [h("option", { value: "" }, "Свободных дат нет")]));
+      } catch (e) { slot.replaceChildren(h("option", { value: "" }, "Даты не загрузились")); toast(e.message); }
+    }
+    body.replaceChildren(
+      table(["Товар", "Штук"], [...chosen.values()].map((c) => [c.name, c.qty]), ""),
+      field("Склад Uzum", stock), field("Дата и время", slot),
+      h("label", { class: "check" }, off, " Сразу списать со своего склада"),
+      state.me.warehouses.length > 1 ? field("С какого склада", wh) : h("span"),
+      atLeast("senior") ? h("label", { class: "check" }, fill, " Товар лежит, но не внесён: внести недостающее") : h("span"),
+      field("Комментарий", comment),
+      h("button", { class: "btn", type: "button", onclick: stepGoods }, "← Назад к товарам"),
+      submit("Создать поставку", async () => {
+        if (!slot.value) throw new Error("Выберите дату");
+        if (!confirm("Создать поставку в Uzum?")) return;
+        const r = await api("/api/cabinet/create", { shop_id: shopId, items, stock_id: stock.value, time_from: slot.value, token,
+          warehouse_id: wh.value, write_off: off.checked, add_missing: fill.checked, comment: comment.value });
+        closeDialog();
+        toast(r.warning || `Поставка создана: накладная №${r.number || "?"}`);
+        state.inv = "date"; state.page = "invoices";
+        refresh();
+      }));
+    await dates();
+  }
+  openDialog("Создать поставку в Uzum", body);
+  stepGoods();
+  await openShop();
+}
+
+async function dateForm(i, redraw) {
+  const slot = h("select"), token = uid();
+  openDialog("Изменить дату поставки", h("p", { class: "sub" }, `Накладная №${i.number}`), field("Дата и время", slot),
+    submit("Изменить дату", async () => {
+      if (!slot.value) throw new Error("Выберите дату");
+      await api("/api/cabinet/date", { id: i.id, time_from: slot.value, token });
+      closeDialog(); toast("Дата изменена"); redraw();
+    }));
+  slot.replaceChildren(h("option", { value: "" }, "Загружаю даты…"));
+  try {
+    const { slots } = await request("/api/cabinet/dates?id=" + i.id);
+    slot.replaceChildren(...(slots.length ? slots.map((s) => h("option", { value: s.from }, `${s.date} ${s.time}`))
+      : [h("option", { value: "" }, "Свободных дат нет")]));
+  } catch (e) { slot.replaceChildren(h("option", { value: "" }, "Даты не загрузились")); toast(e.message); }
+}
+
+function writeOffForm(i) {
+  const wh = select(state.me.warehouses.map((w) => [String(w.id), w.name]), String(state.warehouse || state.me.warehouses[0].id));
+  const fill = h("input", { type: "checkbox" });
+  openDialog("Списать со склада",
+    h("p", { class: "sub" }, `Накладная №${i.number} · ${i.account} · ${i.shop} · ${num(i.total)} шт`),
+    state.me.warehouses.length > 1 ? field("С какого склада", wh) : null,
+    atLeast("senior") ? h("label", { class: "check" }, fill, " Товар лежит, но не внесён: внести недостающее") : null,
+    submit("Списать со склада", async () => {
+      await api("/api/invoices/write-off", { id: i.id, warehouse_id: wh.value, add_missing: fill.checked });
+      closeDialog(); toast("Списано"); refresh();
+    }));
+}

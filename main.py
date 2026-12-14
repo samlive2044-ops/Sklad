@@ -17,7 +17,7 @@ from aiohttp import web
 from app.core import Sklad
 from app.db import DB
 
-VERSION = "2.9"
+VERSION = "3.1"
 ROOT = Path(__file__).resolve().parent
 log = logging.getLogger("sklad")
 
@@ -73,10 +73,13 @@ async def run():
     from app.bot import background, build_bot, clear_commands, set_menu_button
     from app.uzum import UzumSync, parse_accounts
     from app.web import build_app
+    from app.cabinet import SellerCabinet, parse_cabinets
 
     if not public_url:
         log.warning("У сайта нет адреса: Railway -> Settings -> Networking -> Generate Domain, затем Deploy")
     uzum = UzumSync(sklad, parse_accounts(os.getenv("UZUM_ACCOUNTS", "")))
+    cabinet = SellerCabinet(sklad, parse_cabinets(os.getenv("UZUM_CABINETS", "")))
+    log.info("Кабинеты Uzum для создания поставок: %d", len(cabinet.accounts))
     bot = dp = None
     bot_name = ""
     if token:
@@ -85,7 +88,7 @@ async def run():
     else:
         log.warning("BOT_TOKEN не задан: работает только сайт, без уведомлений в Telegram")
 
-    runner = web.AppRunner(build_app(sklad, token, public_url, bot_name, uzum, data_dir), access_log=None)
+    runner = web.AppRunner(build_app(sklad, token, public_url, bot_name, uzum, data_dir, cabinet), access_log=None)
     await runner.setup()
     await web.TCPSite(runner, host, port).start()
     log.info("Сайт: %s", public_url)

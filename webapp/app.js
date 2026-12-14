@@ -7,7 +7,7 @@ if (initData) { tg.ready(); tg.expand(); }
 const $ = (s) => document.querySelector(s);
 const state = { me: null, page: "stock", rows: [], docs: [], returns: { waiting: [], done: [], skipped: [], utilized: [] },
   rtab: "new", ip: "", rshop: "", since: "", dash: {}, warehouse: "", q: "", status: "all", category: "", sort: "name", dir: 1,
-  shop: "", view: localStorage.getItem("sklad-view") || "cards", limit: 60 };
+  shop: "", acc: "", inv: "date", view: localStorage.getItem("sklad-view") || "cards", limit: 60 };
 
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -180,6 +180,7 @@ function helpForm() {
     "Карточка товара: внутри все цвета и размеры (SKU) с количеством у вас и на Uzum.",
     "Привезли товар: нажмите «➕ Приход», выберите карточку, впишите количество, «Сохранить».",
     "Отдаёте товар: нажмите «📤 Отгрузка», выберите товар, «Сохранить». Он сразу спишется со склада.",
+    "Везёте на склад Uzum: «➕ Поставка в Uzum». Накладная создаётся в Uzum, а товар сам списывается со склада.",
     "Отгрузка на Uzum горит оранжевым в «Заданиях», пока Uzum не примет накладную. Нажимать ничего не нужно.",
     "Возвраты появляются сами из Uzum. Когда товар приехал: «Возвраты» → «Принять на склад», посчитайте годные и брак.",
     "Посчитали полку: «Другие операции» → «Пересчёт».",
@@ -188,6 +189,32 @@ function helpForm() {
 }
 
 const shopNames = () => [...new Set(state.rows.flatMap((r) => r.shops || []))].sort();
+// IP first, then its shops: the same order as in the Uzum cabinet
+const accountNames = () => [...new Set(state.rows.flatMap((r) => (r.uz || []).map((u) => u[0])))].sort();
+function ipPicker(redraw) {
+  const accounts = accountNames();
+  if (!accounts.length) return null;
+  if (state.acc && !accounts.includes(state.acc)) { state.acc = ""; state.shop = ""; }
+  const shops = [...new Set(state.rows.flatMap((r) => (r.uz || []).filter((u) => u[0] === state.acc).map((u) => u[1])))].sort();
+  const choice = (label, on, set) => h("button", { type: "button", class: "btn" + (on ? " primary" : ""), "aria-pressed": String(on),
+    onclick: () => { set(); state.limit = 60; redraw(); } }, label);
+  return h("div", { class: "picker" },
+    h("div", { class: "actions", role: "group", "aria-label": "ИП" },
+      choice("Все ИП", !state.acc, () => { state.acc = ""; state.shop = ""; }),
+      accounts.map((a) => choice(a, state.acc === a, () => { state.acc = a; state.shop = ""; }))),
+    state.acc ? h("div", { class: "actions", role: "group", "aria-label": "Магазин" },
+      choice("Все магазины", !state.shop, () => { state.shop = ""; }),
+      shops.map((s) => choice(s, state.shop === s, () => { state.shop = s; }))) : null);
+}
+const mine = (u) => u[0] === state.acc && (!state.shop || u[1] === state.shop);
+// products of the chosen IP or shop, with the Uzum numbers of that IP or shop only
+function scoped() {
+  if (!state.acc) return state.rows;
+  return state.rows.filter((r) => (r.uz || []).some(mine)).map((r) => {
+    const own = r.uz.filter(mine), sum = (i) => own.reduce((s, u) => s + (u[i] || 0), 0);
+    return { ...r, fbo: sum(2), fbs: sum(3), sold: sum(4) };
+  });
+}
 function stockTag(r) {
   if (r.good > 0) return r.low ? h("span", { class: "tag amber" }, "мало") : null;
   return r.fbo > 0 || r.fbs > 0 ? h("span", { class: "tag blue" }, "есть на Uzum") : null;
@@ -201,10 +228,8 @@ const test = { all: () => true, have: (r) => r.good > 0, low: (r) => r.low, inbo
 
 function filtered() {
   const q = state.q.toLowerCase();
-  return state.rows
-    .filter((r) => test[state.status](r) && (!state.category || r.category === state.category) &&
-      (!state.shop || (r.shops || []).includes(state.shop)) &&
-      (!q || matches(r, q)))
+  return scoped()
+    .filter((r) => test[state.status](r) && (!q || matches(r, q)))
     .sort((a, b) => {
       const x = a[state.sort], y = b[state.sort];
       if (x === y) return a.name.localeCompare(b.name, "ru");
@@ -288,7 +313,7 @@ function stockCards() {
 }
 // All SKUs of one card on one screen; the owner can correct the numbers of our own warehouse here.
 async function cardDialog(id) {
-  const group = grouped(state.rows.filter((r) => r.group === id))[0];
+  const group = grouped(scoped().filter((r) => r.group === id))[0];
   if (!group) return closeDialog();
   const edit = atLeast("owner");
   const warehouses = state.me.warehouses.map((w) => [String(w.id), w.name]);
@@ -349,19 +374,22 @@ function uzumLine() {
 }
 
 function stockPage() {
-  const d = state.dash;
+  let d = state.dash;
+  if (state.acc) { // the tiles count the chosen IP or shop
+    const rows = scoped(), sum = (f) => rows.reduce((s, r) => s + f(r), 0);
+    d = { ...d, products: rows.length, good: sum((r) => r.good), inbound: sum((r) => r.inbound), low: sum((r) => (r.low ? 1 : 0)),
+      fbo: sum((r) => r.fbo), oversold: sum((r) => (r.oversold ? 1 : 0)) };
+    if (d.value !== undefined) d.value = sum((r) => r.good * (r.cost || 0));
+  }
   const kpi = (label, value, filter, warn) => h("button", { type: "button", class: "kpi" + (warn && value ? " warn" : ""),
     onclick: () => {
       if (filter === "tasks") return go("tasks");
-      Object.assign(state, { status: filter, q: "", shop: "", category: "", limit: 60 });
+      Object.assign(state, { status: filter, q: "", limit: 60 });
       render().then(() => $("#list")?.scrollIntoView({ behavior: "smooth" }));
     } },
     h("span", null, label), h("strong", null, num(value)));
-  const categories = [...new Set(state.rows.map((r) => r.category).filter(Boolean))].sort();
   const search = h("input", { type: "search", placeholder: "Название, артикул, штрихкод, ячейка", value: state.q,
     "aria-label": "Поиск товара", oninput: (e) => { state.q = e.target.value.trim(); state.limit = 60; drawTable(); } });
-  const shop = select([["", "Все магазины"], ...shopNames().map((s) => [s, s])], state.shop,
-    (e) => { state.shop = e.target.value; state.limit = 60; drawTable(); });
   const sorting = select([["name", "По названию"], ["fbo", "Больше на Uzum"], ["sold", "Лучше продаются"], ["good", "Больше на моём складе"]],
     ["name", "fbo", "sold", "good"].includes(state.sort) ? state.sort : "name",
     (e) => { state.sort = e.target.value; state.dir = state.sort === "name" ? 1 : -1; drawTable(); });
@@ -370,8 +398,6 @@ function stockPage() {
   const wh = select([["", "Все склады"], ...state.me.warehouses.map((w) => [String(w.id), w.name])], state.warehouse,
     (e) => { state.warehouse = e.target.value; refresh(); });
   const status = select(FILTERS, state.status, (e) => { state.status = e.target.value; state.limit = 60; drawTable(); });
-  const category = select([["", "Все категории"], ...categories.map((c) => [c, c])], state.category,
-    (e) => { state.category = e.target.value; drawTable(); });
   const host = h("div");
   return [
     h("div", { class: "head" }, h("h1", null, "Остатки"), h("div", { class: "actions" },
@@ -380,8 +406,11 @@ function stockPage() {
     h("div", { class: "quick" },
       atLeast("senior") ? h("button", { class: "btn primary", type: "button", onclick: () => newDoc("arrive") }, "➕ Приход") : null,
       h("button", { class: "btn primary", type: "button", onclick: () => newDoc("ship") }, "📤 Отгрузка"),
+      h("button", { class: "btn primary", type: "button", onclick: () => newSupply() }, "➕ Поставка в Uzum"),
       h("button", { class: "btn", type: "button", onclick: () => go("labels") }, "🏷 Этикетки"),
       h("button", { class: "btn", type: "button", onclick: () => newDoc() }, "Другие операции")),
+    ipPicker(render),
+    state.acc ? h("p", { class: "sub" }, "Числа Uzum показаны по выбранному ИП. «Мой склад» общий: товар на полке не делится по ИП.") : null,
     h("div", { class: "kpis" },
       kpi("SKU", d.products, "all"), kpi("На моих складах", d.good, "have"), kpi("В пути к нам", d.inbound, "inbound"),
       kpi("Заканчиваются", d.low, "low", true), kpi("Открытые задания", d.tasks, "tasks"),
@@ -391,7 +420,7 @@ function stockPage() {
     uzumLine(),
     state.rows.length && !d.good ? h("div", { class: "card" }, h("b", null, "Ваш склад пока пустой"),
       h("p", { class: "sub" }, "Поэтому «Мой склад» везде 0. То, что лежит на складе Uzum, показано отдельно. Чтобы внести товар, который лежит у вас: «Другие операции» → «Пересчёт: внести, что лежит сейчас».")) : null,
-    h("div", { class: "filters" }, search, shop, wh, status, category, state.view === "cards" ? sorting : null,
+    h("div", { class: "filters" }, search, state.me.warehouses.length > 1 ? wh : null, status, state.view === "cards" ? sorting : null,
       h("button", { class: "btn", type: "button", title: "Наведите камеру на штрихкод товара, и он найдётся сам",
         onclick: () => scan(host, (code) => { state.q = code; search.value = code; drawTable(); }) }, "📷 Найти по штрихкоду")),
     h("div", { class: "actions view" }, viewButton("cards", "Карточки"), viewButton("table", "Таблица")),
@@ -617,7 +646,8 @@ function docCard(d) {
     h("ul", null, d.lines.map((l) => h("li", null, l.name + " — " + num(l.qty) + " шт" +
       (d.type === "count" ? ` (по учёту было ${num(l.done_qty)})` : d.status === "received" ? `, принято ${num(l.done_qty)}, брак ${num(l.defect_qty)}` : d.type === "return" && l.defect_qty ? `, брак ${num(l.defect_qty)} шт` : "")))),
     ...invoices.map((i) => h("p", { class: "sub" }, `Накладная №${i.number} · ${i.shop}: принято ${num(i.accepted)} из ${num(i.total)}`)),
-    h("div", { class: "actions" }, d.actions.map((a) => h("button", { type: "button",
+    h("div", { class: "actions" },
+      d.actions.map((a) => h("button", { type: "button",
       class: "btn " + (a === "cancel" ? "danger" : a === "deliver" ? "" : "primary"), onclick: (e) => act(d, a, e.target) },
       a === "cancel" ? "Отменить" : ACTIONS[a][d.type])),
       state.page === "history" && atLeast("owner") && ["done", "received"].includes(d.status)
@@ -735,9 +765,9 @@ function returnsPage() {
 }
 
 // ---------------------------------------------------------------- more: staff, warehouses, excel, journal
-async function download(kind) {
+async function download(kind, id) {
   try {
-    const { url } = await api("/api/file", { kind });
+    const { url } = await api("/api/file", { kind, id });
     const full = location.origin + url;
     if (initData && tg.openLink) tg.openLink(full); else location.href = url;
   } catch (e) { toast(e.message); }
@@ -748,6 +778,7 @@ async function morePage() {
   blocks.push(h("div", { class: "card" }, h("b", null, "Разделы и печать"), h("div", { class: "actions" },
     atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => go("money") }, "Деньги") : null,
     atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: () => go("reports") }, "Отчёты") : null,
+    h("button", { class: "btn", type: "button", onclick: () => go("history") }, "История"),
     h("button", { class: "btn", type: "button", onclick: () => go("labels") }, "Этикетки"),
     atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => download("backup") }, "Скачать копию базы") : null)));
   if (atLeast("owner")) blocks.push(await cabinetsBlock());
@@ -818,7 +849,8 @@ function importForm() {
 }
 
 // ---------------------------------------------------------------- pages
-const PAGES = [["stock", "Остатки"], ["tasks", "Задания"], ["returns", "Возвраты"], ["labels", "Этикетки", null, true], ["history", "История"],
+const PAGES = [["stock", "Остатки"], ["tasks", "Задания"], ["invoices", "Накладные"], ["returns", "Возвраты"], ["labels", "Этикетки", null, true],
+  ["history", "История", null, true],
   ["money", "Деньги", "owner"], ["reports", "Отчёты", "senior"], ["more", "Ещё"]];
 function drawNav() {
   $("#nav").replaceChildren(h("b", null, "Склад"), h("small", null, state.me.user.name),
@@ -837,6 +869,7 @@ async function render() {
     if (state.page === "stock") content = stockPage();
     else if (state.page === "tasks") content = docsPage("Задания", state.docs.filter((d) => ["planned", "transit", "sent", "pending"].includes(d.status)), "Открытых заданий нет.", true);
     else if (state.page === "returns") content = returnsPage();
+    else if (state.page === "invoices") content = await invoicesPage();
     else if (state.page === "labels") content = await labelsPage();
     else if (state.page === "money") content = await moneyPage();
     else if (state.page === "reports") content = await reportsPage();
@@ -890,6 +923,9 @@ setInterval(async () => {
 (async () => {
   try { await loadMe(); } catch (e) { return gate(e.message); }
   await refresh();
+  // the bot's button «Создать поставку» opens the site on that screen
+  const want = Number(new URLSearchParams(location.search).get("invoice"));
+  if (want) { go("invoices"); newSupply(want); }
   drawBanner();
   flushQueue();
 })();
