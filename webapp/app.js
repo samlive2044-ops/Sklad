@@ -774,6 +774,7 @@ async function download(kind, id) {
 async function morePage() {
   const blocks = [h("div", { class: "head" }, h("h1", null, "Ещё"))];
   blocks.push(h("div", { class: "card" }, h("b", null, "Разделы и печать"), h("div", { class: "actions" },
+    atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => cabinetLoginForm() }, "🔑 Вход в кабинет") : null,
     atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => go("money") }, "Деньги") : null,
     atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: () => go("reports") }, "Отчёты") : null,
     h("button", { class: "btn", type: "button", onclick: () => go("history") }, "История"),

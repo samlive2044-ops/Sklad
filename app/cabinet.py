@@ -33,12 +33,12 @@ LEAD_MS = 3600 * 1000  # the cabinet offers dates starting one hour from now
 YEAR_MS = 365 * 86400 * 1000
 PAUSE = 600  # a cabinet that refused the sign-in is left alone, so Uzum does not lock it
 
-NOT_SET = ("Кабинет не подключён. В Railway → Variables добавьте UZUM_CABINETS = логин:пароль "
-           "(несколько кабинетов через ;), затем Deploy.")
+NOT_SET = "Кабинет не подключён. Владелец вводит логин и пароль: «Ещё» → «Вход в кабинет»."
 BLOCKED = ("Uzum не пускает склад на этот сервер (защита сайта). Обходить защиту программа не будет. "
            "Создайте поставку в кабинете Uzum: она сама появится здесь.")
-BAD_LOGIN = ("В Railway в переменной UZUM_CABINETS вместо логина стоит не телефон и не email. Впишите настоящий "
-             "логин кабинета и пароль, например 901234567:ВашПароль, затем Deploy.")
+NO_RIGHTS = ("Подключённые кабинеты не имеют доступа к этому магазину. Добавьте логин кабинета этого ИП: "
+             "«Ещё» → «Вход в кабинет».")
+BAD_LOGIN = "Вместо логина кабинета записан не телефон и не email. Впишите логин и пароль: «Ещё» → «Вход в кабинет»."
 NO_ANSWER = "Кабинет Uzum не отвечает. Попробуйте ещё раз через минуту"
 
 
@@ -46,11 +46,24 @@ class CabinetError(SkladError):
     """A message that is safe to show: never contains a password or a token."""
 
 
+class NoAccess(CabinetError):
+    """This cabinet has no rights to what was asked."""
+
+
+def looks_like_login(login: str) -> bool:
+    """A phone number or an email."""
+    return "@" in login or len(re.sub(r"\D", "", login)) >= 9
+
+
 def parse_cabinets(text: str) -> list[tuple[str, str]]:
     """UZUM_CABINETS = "login:password;login2:password2", the same format as in the Uzum bot."""
     out = []
-    for chunk in (text or "").split(";"):
+    for chunk in re.split(r"[;\n]", (text or "").strip().strip("\"'")):
         login, sep, password = chunk.strip().partition(":")
+        if sep and not looks_like_login(login):  # «Name:login:password», as the API keys are written
+            second, sep2, rest = password.partition(":")
+            if sep2 and looks_like_login(second):
+                login, password = second, rest
         if sep and login.strip() and password:
             out.append((login.strip(), password))
     return out
@@ -148,12 +161,60 @@ def clean_items(items) -> list[dict]:
 
 class SellerCabinet:
     def __init__(self, sklad: Sklad, accounts: list[tuple[str, str]], send=send):
-        self.sklad, self.accounts, self.send = sklad, dict(accounts), send
+        self.sklad, self.env, self.send = sklad, dict(accounts), send
         self.tokens: dict[str, tuple[str, float]] = {}  # only in memory: nothing about the sign-in is stored
         self.refused: dict[str, tuple[float, str]] = {}
         self.owner_of: dict[int, str] = {}
         self.used: dict[str, float] = {}
         self.lock = asyncio.Lock()
+
+    @property
+    def accounts(self) -> dict:
+        """login -> password: those typed in the program win over the server variable."""
+        typed = {r["login"]: r["password"] for r in
+                 self.sklad.db.q("SELECT login, password FROM uzum_logins ORDER BY added_at, login")}
+        out = dict(typed)
+        for login, password in self.env.items():
+            # a placeholder left in the variable is ignored as soon as a real sign-in has been typed
+            if looks_like_login(login) or not typed:
+                out.setdefault(login, password)
+        return out
+
+    def _forget(self):
+        self.tokens.clear()
+        self.refused.clear()
+        self.owner_of.clear()
+
+    def logins(self, user: dict) -> list[dict]:
+        need(user, 3)
+        return [{"id": r["id"], "login": masked(r["login"])} for r in
+                self.sklad.db.q("SELECT rowid AS id, login FROM uzum_logins ORDER BY added_at, login")]
+
+    async def add_login(self, user: dict, login, password):
+        """Saved only if the cabinet really lets us in."""
+        need(user, 3)
+        login, password = str(login or "").strip().replace(" ", ""), str(password or "")
+        if not looks_like_login(login) or len(login) > 100 or not 0 < len(password) <= 200:
+            raise CabinetError("Введите телефон или email кабинета и пароль")
+        db = self.sklad.db
+        before = db.one("SELECT password FROM uzum_logins WHERE login=?", login)
+        db.run("INSERT OR REPLACE INTO uzum_logins(login,password,added_at) VALUES(?,?,?)", login, password, now())
+        self._forget()
+        try:
+            await self.token(login)
+        except BaseException:
+            if before:
+                db.run("UPDATE uzum_logins SET password=? WHERE login=?", before["password"], login)
+            else:
+                db.run("DELETE FROM uzum_logins WHERE login=?", login)
+            self._forget()
+            raise
+        self.sklad.event(user["id"], None, f"Подключён кабинет Uzum для поставок: {masked(login)}")
+
+    def remove_login(self, user: dict, login_id):
+        need(user, 3)
+        self.sklad.db.run("DELETE FROM uzum_logins WHERE rowid=?", as_int(login_id, "Кабинет", 1))
+        self._forget()
 
     @property
     def enabled(self) -> bool:
@@ -171,8 +232,8 @@ class SellerCabinet:
         known = self.tokens.get(login)
         if known and time.time() < known[1]:
             return known[0]
-        if "@" not in login and len(re.sub(r"\D", "", login)) < 9:
-            raise CabinetError(BAD_LOGIN)
+        if not looks_like_login(login):
+            raise CabinetError(f"{BAD_LOGIN} Сейчас там: {masked(login)}")
         until, why = self.refused.get(login, (0, ""))
         if time.time() < until:
             raise CabinetError(why)
@@ -202,6 +263,8 @@ class SellerCabinet:
             if status == 401 and attempt == 0:
                 self.tokens.pop(login, None)
                 continue
+            if status == 403 and not blocked(status, text):
+                raise NoAccess(refusal(status, text))
             if status >= 400:
                 raise CabinetError(refusal(status, text))
             try:
@@ -223,6 +286,9 @@ class SellerCabinet:
         for login in self.accounts:
             try:
                 await self.call(login, "GET", f"/seller/shop/{shop_id}/v2/invoice/dimensional-groups")
+            except NoAccess:
+                problem = problem or NO_RIGHTS
+                continue
             except CabinetError as e:
                 problem = str(e)
                 continue

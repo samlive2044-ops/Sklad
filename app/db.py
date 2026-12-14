@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS card_names (  -- names of Uzum cards typed by the tea
     grp TEXT PRIMARY KEY, ru TEXT DEFAULT '', uz TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS uzum_accounts (   -- cabinets added inside the program
     name TEXT PRIMARY KEY, token TEXT NOT NULL, added_at INTEGER);
+CREATE TABLE IF NOT EXISTS uzum_logins (     -- seller cabinet sign-ins typed by the owner, for supplies
+    login TEXT PRIMARY KEY, password TEXT NOT NULL, added_at INTEGER);
 CREATE TABLE IF NOT EXISTS partners (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT, phone TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS payments (
@@ -135,13 +137,13 @@ class DB:
                  key, str(value))
 
     def export(self, folder: str | Path) -> Path:
-        """A copy that may leave the server: without Uzum keys, sign in links and sessions."""
+        """A copy that may leave the server: without Uzum keys, cabinet passwords, sign in links and sessions."""
         folder = Path(folder)
         folder.mkdir(parents=True, exist_ok=True)
         dest = folder / f"kopiya-{time.strftime('%Y-%m-%d')}.db"
         out = sqlite3.connect(dest)
         self.conn.backup(out)
-        for table in ("uzum_accounts", "tokens", "invites"):
+        for table in ("uzum_accounts", "uzum_logins", "tokens", "invites"):
             out.execute(f"DELETE FROM {table}")
         out.execute("DELETE FROM settings WHERE key='link_secret' OR key LIKE 'link_salt:%'")
         out.commit()

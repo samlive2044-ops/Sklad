@@ -279,6 +279,23 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         return web.json_response({"enabled": ready, "note": "" if ready else NOT_SET,
                                   "shops": cabinet.shops() if ready else []})
 
+    async def cabinet_logins(request):
+        return web.json_response({"logins": cabinet.logins(request["user"]) if cabinet else []})
+
+    async def cabinet_login(request):
+        d = await body(request)
+        if not cabinet:
+            raise SkladError("Uzum не подключён")
+        await cabinet.add_login(request["user"], d.get("login"), d.get("password"))
+        return web.json_response({"ok": True})
+
+    async def cabinet_login_remove(request):
+        d = await body(request)
+        if not cabinet:
+            raise SkladError("Uzum не подключён")
+        cabinet.remove_login(request["user"], d.get("id"))
+        return web.json_response({"ok": True})
+
     async def cabinet_check(request):
         return web.json_response({"results": await seller().check(request["user"])})
 
@@ -485,7 +502,9 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         web.get("/api/uzum/accounts", cabinets), web.post("/api/uzum/accounts", cabinet_add),
         web.post("/api/uzum/accounts/delete", cabinet_remove), web.get("/api/dashboard", dashboard),
         web.get("/api/stock", stock), web.get("/api/invoices", invoices),
-        web.get("/api/cabinet/shops", cabinet_shops), web.post("/api/cabinet/check", cabinet_check),
+        web.get("/api/cabinet/shops", cabinet_shops), web.get("/api/cabinet/logins", cabinet_logins),
+        web.post("/api/cabinet/login", cabinet_login), web.post("/api/cabinet/login/remove", cabinet_login_remove),
+        web.post("/api/cabinet/check", cabinet_check),
         web.get("/api/cabinet/groups", cabinet_groups), web.get("/api/cabinet/skus", cabinet_skus),
         web.post("/api/cabinet/stocks", cabinet_stocks), web.post("/api/cabinet/slots", cabinet_slots),
         web.post("/api/cabinet/create", cabinet_create), web.get("/api/cabinet/dates", cabinet_dates),

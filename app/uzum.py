@@ -13,7 +13,7 @@ from datetime import datetime
 
 import aiohttp
 
-from .core import Sklad, SkladError, as_int, clean, day, need, now, picture, sku_code, today
+from .core import TZ, Sklad, SkladError, as_int, clean, day, need, now, picture, sku_code, today
 
 BASE = "https://api-seller.uzum.uz/api/seller-openapi"
 log = logging.getLogger("uzum")
@@ -375,6 +375,22 @@ def shown_number(raw) -> str:
     return text[cut:-1]
 
 
+def seconds(moment) -> int | None:
+    """A date of the official API: a date-time string by its description, a number of (milli)seconds in places."""
+    text = str(moment if moment is not None else "").strip()
+    if not text:
+        return None
+    try:
+        stamp = float(text)
+    except ValueError:
+        try:
+            found = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return int((found if found.tzinfo else found.replace(tzinfo=TZ)).timestamp())
+    return int(stamp / 1000 if stamp > 10**11 else stamp) if 0 < stamp < 10**14 else None
+
+
 def parse_invoice(r: dict, shop: dict) -> dict:
     state = r.get("invoiceStatus") or {}
     value = str(state.get("value") or r.get("status") or "").upper()
@@ -384,8 +400,8 @@ def parse_invoice(r: dict, shop: dict) -> dict:
     slot = None  # Uzum said nothing: what we knew stays
     if str(reserved.get("status") or "").upper() == "CANCELED":
         slot = 0  # the booked date was given up
-    elif isinstance(moment, (int, float)):
-        slot = int(moment // 1000 if moment > 10**11 else moment)
+    else:
+        slot = seconds(moment)
     return {"slot": slot, "stock": clean((r.get("stock") or {}).get("title"), 120), "id": r["id"], "shop_id": shop["id"], "shop": clean(shop.get("name"), 80),
             "number": clean(shown_number(r.get("invoiceNumber") or r["id"]), 40), "status": value,
             "status_text": clean(state.get("text") or value, 80), "created": day(r.get("dateCreated")),

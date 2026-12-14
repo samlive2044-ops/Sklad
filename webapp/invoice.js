@@ -82,7 +82,7 @@ async function invoicesPage() {
 async function newSupply(wantShop) {
   let info;
   try { info = await request("/api/cabinet/shops"); } catch (e) { return toast(e.message); }
-  if (!info.enabled) return openDialog("Создать поставку в Uzum", h("p", null, info.note));
+  if (!info.enabled) return openDialog("Создать поставку в Uzum", h("p", null, info.note), cabinetButton());
   if (!info.shops.length) return openDialog("Создать поставку в Uzum", h("p", null, "Магазинов пока нет. Нажмите «Обновить из Uzum»."));
   const chosen = new Map(), body = h("div"), list = h("div"), total = h("p");
   const start = info.shops.find((s) => s.shop_id === wantShop) ||
@@ -144,7 +144,7 @@ async function newSupply(wantShop) {
         atLeast("owner") ? submit("Проверить вход в кабинет", async () => {
           const r = await api("/api/cabinet/check", {});
           toast(r.results.map((x) => `${x.login}: ${x.message}`).join("\n"));
-        }, "btn") : h("span"));
+        }, "btn") : h("span"), cabinetButton() || h("span"));
     }
   }
   const stepGoods = () => body.replaceChildren(field("ИП и магазин", shop), groupBox, field("Поиск товара", search), list, total,
@@ -222,5 +222,28 @@ function writeOffForm(i) {
     submit("Списать со склада", async () => {
       await api("/api/invoices/write-off", { id: i.id, warehouse_id: wh.value, add_missing: fill.checked });
       closeDialog(); toast("Списано"); refresh();
+    }));
+}
+
+// ---------------------------------------------------------------- the owner types the cabinet sign-in here
+const cabinetButton = () => (atLeast("owner")
+  ? h("button", { class: "btn primary", type: "button", onclick: () => cabinetLoginForm() }, "🔑 Ввести логин кабинета") : null);
+
+async function cabinetLoginForm() {
+  let saved;
+  try { saved = (await request("/api/cabinet/logins")).logins; } catch (e) { return toast(e.message); }
+  const login = h("input", { type: "text", autocomplete: "off", placeholder: "901234567", maxlength: "100" });
+  const password = h("input", { type: "password", autocomplete: "new-password", maxlength: "200" });
+  openDialog("Вход в кабинет Uzum",
+    h("p", { class: "sub" }, "Нужен, чтобы создавать поставки и менять дату. Тот же логин и пароль, с которыми вы входите в seller.uzum.uz."),
+    ...saved.map((x) => h("div", { class: "card actions" }, h("b", null, x.login),
+      h("button", { class: "btn danger", type: "button", onclick: async () => {
+        if (!confirm("Убрать этот кабинет?")) return;
+        try { await api("/api/cabinet/login/remove", { id: x.id }); cabinetLoginForm(); } catch (e) { toast(e.message); }
+      } }, "Убрать"))),
+    field("Телефон или email", login), field("Пароль кабинета", password),
+    submit("Проверить и сохранить", async () => {
+      await api("/api/cabinet/login", { login: login.value, password: password.value });
+      password.value = ""; toast("Вход работает, кабинет сохранён"); cabinetLoginForm();
     }));
 }

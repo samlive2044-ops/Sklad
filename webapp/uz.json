@@ -780,7 +780,6 @@
  "Списать со склада": "Ombordan chiqarish",
  "Списано": "Chiqarildi",
  "Везёте на склад Uzum: «➕ Поставка в Uzum». Накладная создаётся в Uzum, а товар сам списывается со склада.": "Uzum omboriga olib borsangiz: «➕ Uzumga yetkazib berish». Yuk xati Uzumda yaratiladi, tovar ombordan o‘zi chiqariladi.",
- "Кабинет не подключён. В Railway → Variables добавьте UZUM_CABINETS = логин:пароль (несколько кабинетов через ;), затем Deploy.": "Kabinet ulanmagan. Railway → Variables’da UZUM_CABINETS = login:parol qo‘shing (bir nechta kabinet ; orqali), keyin Deploy.",
  "Uzum не пускает склад на этот сервер (защита сайта). Обходить защиту программа не будет. Создайте поставку в кабинете Uzum: она сама появится здесь.": "Uzum bu serverdan omborni kiritmayapti (sayt himoyasi). Dastur himoyani aylanib o‘tmaydi. Yetkazib berishni Uzum kabinetida yarating: u bu yerda o‘zi paydo bo‘ladi.",
  "Кабинет Uzum не отвечает. Попробуйте ещё раз через минуту": "Uzum kabineti javob bermayapti. Bir daqiqadan keyin qayta urinib ko‘ring",
  "Вход работает": "Kirish ishlayapti",
@@ -791,5 +790,16 @@
  "Поставок с датой впереди пока нет.": "Hozircha sanasi oldinda bo‘lgan yetkazib berish yo‘q.",
  "Накладных из Uzum ещё нет.": "Uzumdan hali yuk xati yo‘q.",
  "Всего накладных из Uzum: {}. Без даты и с прошедшей датой не показываются.": "Uzumdan jami yuk xatlari: {}. Sanasiz va sanasi o‘tganlari ko‘rsatilmaydi.",
- "В Railway в переменной UZUM_CABINETS вместо логина стоит не телефон и не email. Впишите настоящий логин кабинета и пароль, например 901234567:ВашПароль, затем Deploy.": "Railway’da UZUM_CABINETS o‘zgaruvchisida login o‘rnida telefon ham, email ham yo‘q. Kabinetning haqiqiy logini va parolini yozing, masalan 901234567:Parolingiz, keyin Deploy."
+ "Кабинет не подключён. Владелец вводит логин и пароль: «Ещё» → «Вход в кабинет».": "Kabinet ulanmagan. Egasi login va parolni kiritadi: «Yana» → «Kabinetga kirish».",
+ "🔑 Ввести логин кабинета": "🔑 Kabinet loginini kiritish",
+ "🔑 Вход в кабинет": "🔑 Kabinetga kirish",
+ "Вход в кабинет Uzum": "Uzum kabinetiga kirish",
+ "Нужен, чтобы создавать поставки и менять дату. Тот же логин и пароль, с которыми вы входите в seller.uzum.uz.": "Yetkazib berish yaratish va sanani o‘zgartirish uchun kerak. seller.uzum.uz’ga kiradigan login va parolingiz.",
+ "Убрать этот кабинет?": "Bu kabinet olib tashlansinmi?",
+ "Телефон или email": "Telefon yoki email",
+ "Пароль кабинета": "Kabinet paroli",
+ "Проверить и сохранить": "Tekshirish va saqlash",
+ "Вход работает, кабинет сохранён": "Kirish ishlayapti, kabinet saqlandi",
+ "Введите телефон или email кабинета и пароль": "Kabinet telefoni yoki emaili va parolini kiriting",
+ "Подключённые кабинеты не имеют доступа к этому магазину. Добавьте логин кабинета этого ИП: «Ещё» → «Вход в кабинет».": "Ulangan kabinetlarning bu do‘konga ruxsati yo‘q. Shu YaTT kabinetining loginini qo‘shing: «Yana» → «Kabinetga kirish»."
 }
