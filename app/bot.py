@@ -184,7 +184,7 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
             await denied(message)
             return
         sklad.reset_link(user["id"])
-        await reply(message, "Старая ссылка отключена. Напишите /site, чтобы получить новую.")
+        await reply(message, "Старая ссылка отключена. Нажмите «🔗 Ссылка на сайт», чтобы получить новую.")
 
     @router.message(F.chat.type == "private", F.text.in_(set(PRESSED)))
     async def pressed(message: Message, state: FSMContext):
@@ -316,6 +316,25 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
             sklad.db.set_setting("group_chat", "")
             await reply(message, "Группа отключена. Уведомления будут приходить вам в личные сообщения.")
 
+    @router.message(Command("priemka"))
+    async def bind_acceptance(message: Message):
+        user = member(message)
+        if not user or user["role"] != "owner":
+            return
+        if message.chat.type == "private":
+            await reply(message, "Напишите /priemka в теме группы, куда присылать приёмку Uzum.")
+            return
+        sklad.db.set_setting("accept_chat", message.chat.id)
+        sklad.db.set_setting("accept_thread", message.message_thread_id if message.is_topic_message else "")
+        await reply(message, "Готово. Приёмка Uzum (план и факт) будет приходить сюда.")
+
+    @router.message(Command("priemka_off"))
+    async def unbind_acceptance(message: Message):
+        user = member(message)
+        if user and user["role"] == "owner":
+            sklad.db.set_setting("accept_chat", "")
+            await reply(message, "Тема приёмки отключена. Приёмка будет приходить вместе с остальными уведомлениями.")
+
     @router.message(Command("stock"))
     async def stock_cmd(message: Message, command: CommandObject):
         if not member(message):
@@ -420,8 +439,10 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
 async def send_outbox(bot: Bot, sklad: Sklad, owner_id: int | None) -> None:
     """Deliver queued notifications one by one; a message is marked sent only after Telegram accepted it."""
     for item in sklad.db.q("SELECT * FROM outbox WHERE sent=0 ORDER BY id LIMIT 10"):
-        chat = sklad.db.setting("group_chat")
-        thread = sklad.db.setting("group_thread")
+        own = item["kind"] == "accept" and sklad.db.setting("accept_chat")
+        where = "accept" if own else "group"
+        chat = sklad.db.setting(f"{where}_chat")
+        thread = sklad.db.setting(f"{where}_thread")
         target = int(chat) if chat else owner_id
         if not target:
             return
@@ -434,7 +455,7 @@ async def send_outbox(bot: Bot, sklad: Sklad, owner_id: int | None) -> None:
             await asyncio.sleep(e.retry_after)
             return
         except TelegramMigrateToChat as e:
-            sklad.db.set_setting("group_chat", e.migrate_to_chat_id)
+            sklad.db.set_setting(f"{where}_chat", e.migrate_to_chat_id)
             return
         except TelegramAPIError as e:
             log.warning("notification %s not sent: %s", item["id"], e)

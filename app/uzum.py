@@ -9,6 +9,7 @@ import asyncio
 from contextvars import ContextVar
 import json
 import logging
+from datetime import datetime
 
 import aiohttp
 
@@ -312,6 +313,197 @@ def _product_for(sklad: Sklad, row: dict) -> tuple[int | None, bool]:
     return pid, True
 
 
+ACCEPTED = {"ACCEPTED", "COMPLETED"}
+CANCELED = {"CANCELED", "CANCELLED", "REJECTED", "DELETED"}
+LINK_DAYS = 14  # an invoice and our shipment of the same goods are this close in time
+
+
+def shown_number(raw) -> str:
+    """The number as the cabinet shows it: the API's 13 digits without the last (check) one."""
+    text = str(raw or "")
+    if len(text) < 13 or not text.isdigit():
+        return text
+    cut = len(text) - len(text[1:].lstrip("0")) if text.startswith("10") else 0
+    return text[cut:-1]
+
+
+def parse_invoice(r: dict, shop: dict) -> dict:
+    state = r.get("invoiceStatus") or {}
+    value = str(state.get("value") or r.get("status") or "").upper()
+    canceled = value in CANCELED
+    return {"id": r["id"], "shop_id": shop["id"], "shop": clean(shop.get("name"), 80),
+            "number": clean(shown_number(r.get("invoiceNumber") or r["id"]), 40), "status": value,
+            "status_text": clean(state.get("text") or value, 80), "created": day(r.get("dateCreated")),
+            "accepted_at": day(r.get("dateAccepted")), "total": int(r.get("totalToStock") or 0),
+            "accepted": int(r.get("totalAccepted") or 0),
+            "done": int(canceled or value in ACCEPTED or bool(r.get("dateAccepted"))), "canceled": int(canceled),
+            "items": None}
+
+
+def invoice_items(products) -> list[dict]:
+    out = []
+    for p in _as_list(products):
+        for sku in p.get("skuForInvoiceDtoList") or [p]:
+            out.append({"sku_id": sku.get("id") if p.get("skuForInvoiceDtoList") else sku.get("skuId"),
+                        "title": clean(sku.get("skuTitle") or p.get("productTitle") or "", 160),
+                        "qty": int(sku.get("quantityToStock") or 0), "accepted": int(sku.get("quantityAccepted") or 0)})
+    return out
+
+
+async def fetch_invoices(session, token: str, known: dict) -> list[dict]:
+    """The latest supply invoices of all shops. Contents are asked only for new or changed ones."""
+    shops = await get(session, token, "/v1/shops")
+    if isinstance(shops, dict):
+        shops = shops.get("payload") or shops.get("shops") or []
+    out = []
+    old_date = day(now() - 60 * 86400)
+    for shop in shops or []:
+        data = await get(session, token, f"/v1/shop/{shop['id']}/invoice", {"page": 0, "size": 50})
+        for r in _as_list(data):
+            row = parse_invoice(r, shop)
+            before = known.get(row["id"])
+            if not before and row["done"] and (row["accepted_at"] or row["created"]) < old_date:
+                continue  # old history is not needed
+            changed = not before or before["items"] == "[]" or any(before[k] != row[k]
+                                                                   for k in ("status", "total", "accepted", "done"))
+            if changed and not row["canceled"]:
+                row["items"] = invoice_items(await get(session, token, f"/v1/shop/{shop['id']}/invoice/products",
+                                                       {"invoiceId": row["id"]}))
+            out.append(row)
+    return out
+
+
+def accepting(row: dict) -> bool:
+    """The warehouse has started to count the goods."""
+    text = f"{row['status_text']} {row['status']}".lower()
+    return not row["done"] and (row["accepted"] > 0 or any(w in text for w in ("приемк", "приёмк", "accept", "receiv")))
+
+
+def _days_apart(first: str, second: str) -> int:
+    try:
+        return abs((datetime.strptime(first, "%Y-%m-%d") - datetime.strptime(second, "%Y-%m-%d")).days)
+    except ValueError:
+        return 0  # Uzum gave no date: do not refuse because of it
+
+
+def _link_invoice(sklad: Sklad, inv: dict, products: dict) -> int | None:
+    """Our shipment this invoice belongs to: the oldest waiting one with the same goods that still lacks them."""
+    db = sklad.db
+    sent = {}
+    for item in json.loads(inv["items"] or "[]"):
+        pid = products.get(item["sku_id"])
+        if pid:
+            sent[pid] = sent.get(pid, 0) + item["qty"]
+    if not sent:
+        return None
+    for d in db.q("SELECT id, created_at FROM docs WHERE type='ship' AND channel='uzum' AND status='sent' ORDER BY id"):
+        created = day(d["created_at"])
+        if inv["created"] and _days_apart(created, inv["created"]) > LINK_DAYS:
+            continue
+        if inv["done"] and inv["accepted_at"] and inv["accepted_at"] < created:
+            continue  # accepted before these goods left us: another delivery
+        ours = {r["product_id"]: r["qty"] for r in db.q("SELECT product_id, qty FROM doc_lines WHERE doc_id=?", d["id"])}
+        common = set(ours) & set(sent)
+        if not common or len(common) * 2 < len(sent):
+            continue
+        covered: dict = {}
+        for other in db.q("SELECT items FROM uzum_invoices WHERE doc_id=?", d["id"]):
+            for item in json.loads(other["items"] or "[]"):
+                pid = products.get(item["sku_id"])
+                covered[pid] = covered.get(pid, 0) + item["qty"]
+        if any(covered.get(pid, 0) < ours[pid] for pid in common):
+            return d["id"]
+    return None
+
+
+def _close_shipment(sklad: Sklad, doc_id: int, products: dict) -> bool:
+    """Everything we sent is in invoices and all of them are accepted: the task closes by itself."""
+    db = sklad.db
+    if not db.one("SELECT 1 FROM docs WHERE id=? AND status='sent'", doc_id):
+        return False
+    linked = db.q("SELECT items, done FROM uzum_invoices WHERE doc_id=?", doc_id)
+    seen = {products.get(i["sku_id"]) for r in linked for i in json.loads(r["items"] or "[]")}
+    ours = {r["product_id"] for r in db.q("SELECT product_id FROM doc_lines WHERE doc_id=?", doc_id)}
+    if not linked or not all(r["done"] for r in linked) or not ours <= seen:
+        return False
+    db.run("UPDATE docs SET status='done', updated_at=? WHERE id=?", now(), doc_id)
+    sklad.event(None, doc_id, f"Отгрузка №{doc_id}: принята Uzum")
+    return True
+
+
+def _plan_fact(sklad: Sklad, inv: dict, closed: bool) -> str:
+    db = sklad.db
+    short = inv["total"] - inv["accepted"]
+    head = (f"⚠️ Uzum принял не всё: не хватает {short} шт" if short > 0 else "✅ Uzum принял накладную")
+    lines = [head, f"Накладная №{inv['number']}", f"Магазин: {inv['shop']}"]
+    if inv["doc_id"]:
+        d = db.one("SELECT comment FROM docs WHERE id=?", inv["doc_id"])
+        lines.append(f"Отгрузка со склада №{inv['doc_id']}" + (f" · {d['comment']}" if d and d["comment"] else ""))
+    else:
+        lines.append("⚠️ Этой отгрузки нет в программе: товар со склада не списан")
+    lines += [f"План: {inv['total']} шт", f"Факт: {inv['accepted']} шт", f"Разница: {inv['accepted'] - inv['total']:+d} шт"]
+    names = {r["sku_id"]: r["title"] for r in db.q("SELECT sku_id, title FROM uzum_skus")}
+    items = json.loads(inv["items"] or "[]")
+    for i in items[:30]:
+        mark = "✅" if i["accepted"] >= i["qty"] else "⚠️"
+        lines.append(f"{mark} {names.get(i['sku_id']) or i['title']}: {i['qty']} → {i['accepted']}")
+    if len(items) > 30:
+        lines.append(f"…и ещё {len(items) - 30}")
+    if closed:
+        ours = db.one("SELECT COALESCE(SUM(qty),0) n FROM doc_lines WHERE doc_id=?", inv["doc_id"])["n"]
+        theirs = db.one("SELECT COALESCE(SUM(total),0) n FROM uzum_invoices WHERE doc_id=?", inv["doc_id"])["n"]
+        if ours != theirs:
+            lines.append(f"Со склада списано {ours} шт, в накладных Uzum {theirs} шт")
+        lines.append(f"Отгрузка №{inv['doc_id']} закрыта")
+    return "\n".join(lines)
+
+
+def apply_invoices(sklad: Sklad, account: str, rows: list[dict]) -> None:
+    """Remember invoices, tie them to our shipments and tell the team when Uzum starts and finishes accepting."""
+    db = sklad.db
+    with db.tx():
+        first = not db.setting(f"invoices_from:{account}")
+        for r in rows:
+            old = db.one("SELECT * FROM uzum_invoices WHERE id=?", r["id"])
+            items = json.dumps(r["items"], ensure_ascii=False) if r["items"] is not None else (old or {}).get("items", "[]")
+            # finished before the program ever looked: only remembered
+            announced = old["announced"] if old else ("old" if first and r["done"] else "")
+            db.run("INSERT OR REPLACE INTO uzum_invoices(id,account,shop_id,shop,number,status,status_text,created,"
+                   "accepted_at,total,accepted,items,done,canceled,doc_id,announced) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   r["id"], account, r["shop_id"], r["shop"], r["number"], r["status"], r["status_text"], r["created"],
+                   r["accepted_at"], r["total"], r["accepted"], items, r["done"], r["canceled"],
+                   (old or {}).get("doc_id"), announced)
+
+        products = {r["sku_id"]: r["product_id"] for r in db.q("SELECT sku_id, product_id FROM uzum_skus")}
+        for inv in db.q("SELECT * FROM uzum_invoices WHERE account=? AND doc_id IS NULL AND canceled=0 "
+                        "AND announced<>'old' ORDER BY id", account):
+            doc_id = _link_invoice(sklad, inv, products)
+            if doc_id:
+                db.run("UPDATE uzum_invoices SET doc_id=? WHERE id=?", doc_id, inv["id"])
+
+        for inv in db.q("SELECT * FROM uzum_invoices WHERE account=? AND announced<>'old' ORDER BY id", account):
+            closed = bool(inv["doc_id"] and inv["done"]) and _close_shipment(sklad, inv["doc_id"], products)
+            if inv["announced"] == "done":
+                continue
+            if inv["canceled"]:
+                if inv["doc_id"]:
+                    sklad.notify(f"❌ Uzum: накладная №{inv['number']} отменена ({inv['shop']})\n"
+                                 f"Отгрузка №{inv['doc_id']} снова без накладной", "accept")
+                    db.run("UPDATE uzum_invoices SET doc_id=NULL WHERE id=?", inv["id"])
+                mark = "done"
+            elif inv["done"]:
+                sklad.notify(_plan_fact(sklad, inv, closed), "accept")
+                mark = "done"
+            elif accepting(inv) and inv["announced"] != "accepting":
+                sklad.notify(f"📥 Uzum начал приёмку\nНакладная №{inv['number']}\nМагазин: {inv['shop']}\n"
+                             f"В накладной: {inv['total']} шт", "accept")
+                mark = "accepting"
+            else:
+                continue
+            db.run("UPDATE uzum_invoices SET announced=? WHERE id=?", mark, inv["id"])
+        db.set_setting(f"invoices_from:{account}", db.setting(f"invoices_from:{account}") or now())
+
+
 def apply(sklad: Sklad, account: str, rows: list[dict]) -> dict:
     """Store one account's stocks. Our own warehouse balances are not touched."""
     db = sklad.db
@@ -404,6 +596,8 @@ class UzumSync:
                 raise SkladError("Этот кабинет нельзя убрать здесь: он задан в настройках сервера или уже убран")
             db.run("DELETE FROM uzum_accounts WHERE name=?", name)
             db.run("DELETE FROM uzum_skus WHERE account=?", name)
+            db.run("DELETE FROM uzum_invoices WHERE account=?", name)
+            db.run("DELETE FROM settings WHERE key=?", f"invoices_from:{name}")
             db.run("DELETE FROM uzum_returns WHERE account=? AND doc_id IS NULL", name)
             db.run("DELETE FROM settings WHERE key IN (?,?)", f"shops:{name}", f"returns_from:{name}")
             db.set_setting("uzum_error", "")
@@ -491,6 +685,14 @@ class UzumSync:
                     except Exception:
                         log.exception("returns of %s failed", name)
                         errors.append(f"{name}: не удалось загрузить возвраты")
+                    try:  # supply invoices: the plan and the fact of the acceptance
+                        known = {r["id"]: r for r in self.sklad.db.q("SELECT * FROM uzum_invoices WHERE account=?", name)}
+                        apply_invoices(self.sklad, name, await fetch_invoices(session, token, known))
+                    except UzumError as e:
+                        errors.append(f"{name}, накладные: {e}")
+                    except Exception:
+                        log.exception("invoices of %s failed", name)
+                        errors.append(f"{name}: не удалось загрузить накладные")
             if loaded:
                 self.sklad.db.set_setting("uzum_at", now())
             self.sklad.db.set_setting("uzum_error", "; ".join(errors))

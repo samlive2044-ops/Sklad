@@ -179,7 +179,8 @@ function helpForm() {
     "Что лежит у вас: нажмите плитку «На моих складах».",
     "Карточка товара: внутри все цвета и размеры (SKU) с количеством у вас и на Uzum.",
     "Привезли товар: нажмите «➕ Приход», выберите карточку, впишите количество, «Сохранить».",
-    "Отдаёте товар: нажмите «📤 Отгрузка», выберите товар, «Сохранить». Потом в «Заданиях» нажмите «Отправить».",
+    "Отдаёте товар: нажмите «📤 Отгрузка», выберите товар, «Сохранить». Он сразу спишется со склада.",
+    "Отгрузка на Uzum горит оранжевым в «Заданиях», пока Uzum не примет накладную. Нажимать ничего не нужно.",
     "Возвраты появляются сами из Uzum. Когда товар приехал: «Возвраты» → «Принять на склад», посчитайте годные и брак.",
     "Посчитали полку: «Другие операции» → «Пересчёт».",
     "Ошиблись: скажите владельцу, он отменит операцию в «Истории».",
@@ -462,7 +463,7 @@ function productForm(p = {}) {
 const KINDS = [
   ["arrive", "Приход: товар уже у меня", "Привезли, он лежит на складе. Остаток вырастет сразу.", "senior"],
   ["supply", "Заказал, товар ещё едет", "Например, из Китая. Когда приедет: «Задания» → «Принять товар».", "senior"],
-  ["ship", "Отгрузка: отдаю товар", "На Uzum, OLX или клиенту. Остаток уменьшится после «Отправить» в «Заданиях».", "worker"],
+  ["ship", "Отгрузка: отдаю товар", "На Uzum, OLX или клиенту. Остаток уменьшится сразу.", "worker"],
   ["transfer", "Переместить между моими складами", "Из одного вашего склада в другой.", "worker"],
   ["writeoff", "Списать: брак или потеря", "Старший подтверждает в «Заданиях».", "worker"],
   ["count", "Пересчёт: внести, что лежит сейчас", "Для первого заполнения склада и проверки. Подтверждается в «Заданиях».", "worker"]];
@@ -484,6 +485,13 @@ function newDoc(choice) {
   const party = h("input", { placeholder: "поставщик, клиент или номер накладной" });
   const eta = h("input", { type: "date" });
   const planned = h("input", { type: "checkbox", style: "width:auto;min-height:0" });
+  const fill = h("input", { type: "checkbox", style: "width:auto;min-height:0" });
+  const fillBox = h("label", { hidden: true }, fill, " Товар лежит на складе, но не внесён в программу: внести недостающее и отгрузить");
+  // the server counts the real shortage in the chosen warehouse; here we only decide whether to offer it
+  const offerFill = () => {
+    fillBox.hidden = !(kind === "ship" && atLeast("senior") &&
+      (warehouses.length > 1 || [...lines.values()].some((l) => Number(l.qty) > l.row.available)));
+  };
   const comment = h("textarea");
   const list = h("div");
   const grid = h("div", { class: "cards chooser" });
@@ -546,12 +554,13 @@ function newDoc(choice) {
   function drawLines() {
     list.replaceChildren(...(lines.size ? [...lines.values()].map((l) => {
       const qty = h("input", { type: "number", min: "0", inputmode: "numeric", value: l.qty, "aria-label": "Количество: " + l.row.name,
-        placeholder: kind === "count" ? "факт" : "шт", oninput: (e) => { l.qty = e.target.value; }, onchange: () => drawGrid() });
+        placeholder: kind === "count" ? "факт" : "шт", oninput: (e) => { l.qty = e.target.value; offerFill(); }, onchange: () => drawGrid() });
       const remove = h("button", { class: "btn danger", type: "button", "aria-label": "Убрать " + l.row.name,
         onclick: () => { lines.delete(l.row.id); drawLines(); drawGrid(); } }, "✕");
       return h("div", { class: "line" }, h("div", null, l.row.name,
         h("span", { class: "sub" }, kind === "count" ? "сколько лежит на самом деле" : "у меня свободно " + num(l.row.available))), qty, remove);
     }) : [h("p", { class: "sub" }, "Пока ничего не выбрано: нажмите на карточку товара ниже.")]));
+    offerFill();
   }
 
   openDialog(choice === "arrive" ? "Приход на склад" : state.me.types[kind], host,
@@ -570,6 +579,8 @@ function newDoc(choice) {
     }) }, "📷 Штрихкод")),
     grid,
     field(kind === "writeoff" ? "Причина списания (обязательно)" : "Комментарий", comment),
+    kind === "ship" ? h("p", { class: "sub" }, "Товар спишется со склада сразу. Отгрузка на Uzum закроется сама, когда Uzum примет накладную.") : null,
+    fillBox,
     submit("Сохранить", async () => {
       const items = [...lines.values()].map((l) => {
         if (kind === "count" && l.qty === "") throw new Error("Укажите, сколько насчитали: " + l.row.name);
@@ -577,7 +588,8 @@ function newDoc(choice) {
       });
       const saved = await api("/api/docs", { type: kind, arrived: choice === "arrive", client_key: key, warehouse_id: wh.value,
         to_warehouse_id: to.value, channel: channel.value, party: party.value, eta: eta.value, planned: planned.checked,
-        comment: comment.value, lines: items });
+        comment: comment.value, lines: items, sent: kind === "ship",
+        add_missing: !fillBox.hidden && fill.checked });
       closeDialog(); toast(saved.queued ? "Нет интернета: операция отправится позже" : "Сохранено"); refresh();
     }));
   drawLines();
@@ -585,24 +597,30 @@ function newDoc(choice) {
 }
 
 // ---------------------------------------------------------------- tasks and history
-const ACTIONS = { send: { supply: "Выехала", ship: "Отправить", transfer: "Отправить" }, deliver: { ship: "Доставлено" },
+const ACTIONS = { send: { supply: "Выехала", ship: "Отправить", transfer: "Отправить" }, deliver: { ship: "Закрыть вручную" },
   receive: { supply: "Принять товар", transfer: "Принять" }, approve: { writeoff: "Подтвердить", count: "Подтвердить" }, cancel: {} };
 const COLORS = { planned: "amber", transit: "blue", sent: "blue", pending: "amber", done: "green", received: "green", canceled: "" };
 
 function docCard(d) {
+  // a shipment to Uzum waits for the warehouse there: orange until the invoice is accepted
+  const uzumWait = d.type === "ship" && d.channel === "uzum" && d.status === "sent";
+  const invoices = d.invoices || [];
+  const status = !uzumWait ? state.me.statuses[d.status]
+    : invoices.some((i) => i.accepted > 0) ? "Uzum принимает" : "Ждёт приёмки Uzum";
   const late = d.type === "supply" && d.eta && d.eta < state.me.today && ["planned", "transit"].includes(d.status);
   return h("div", { class: "card" },
     h("div", { class: "head" }, h("b", null, `${state.me.types[d.type]} №${d.id}`),
       h("div", null, late ? h("span", { class: "tag red" }, "опаздывает") : null, " ",
-        h("span", { class: "tag " + COLORS[d.status] }, state.me.statuses[d.status]))),
+        h("span", { class: "tag " + (uzumWait ? "amber" : COLORS[d.status]) }, status))),
     h("span", { class: "sub" }, [d.warehouse + (d.to_warehouse ? " → " + d.to_warehouse : ""), state.me.channels[d.channel], d.party,
       d.eta && "ждём " + d.eta, `${d.author || ""} ${when(d.created_at)}`, d.comment].filter(Boolean).join(" · ")),
     h("ul", null, d.lines.map((l) => h("li", null, l.name + " — " + num(l.qty) + " шт" +
       (d.type === "count" ? ` (по учёту было ${num(l.done_qty)})` : d.status === "received" ? `, принято ${num(l.done_qty)}, брак ${num(l.defect_qty)}` : d.type === "return" && l.defect_qty ? `, брак ${num(l.defect_qty)} шт` : "")))),
+    ...invoices.map((i) => h("p", { class: "sub" }, `Накладная №${i.number} · ${i.shop}: принято ${num(i.accepted)} из ${num(i.total)}`)),
     h("div", { class: "actions" }, d.actions.map((a) => h("button", { type: "button",
-      class: "btn " + (a === "cancel" ? "danger" : "primary"), onclick: (e) => act(d, a, e.target) },
+      class: "btn " + (a === "cancel" ? "danger" : a === "deliver" ? "" : "primary"), onclick: (e) => act(d, a, e.target) },
       a === "cancel" ? "Отменить" : ACTIONS[a][d.type])),
-      state.page === "history" && atLeast("owner") && ["done", "received"].includes(d.status) && d.type !== "ship"
+      state.page === "history" && atLeast("owner") && ["done", "received"].includes(d.status)
         ? h("button", { class: "btn danger", type: "button", onclick: async () => {
           if (!confirm(`Отменить ${state.me.types[d.type]} №${d.id}? Остатки вернутся, как были до неё.`)) return;
           try { await api("/api/doc/act", { id: d.id, action: "undo" }); toast("Операция отменена"); } catch (e) { toast(e.message); }
@@ -614,6 +632,7 @@ function docCard(d) {
 
 async function act(d, action, button) {
   if (d.type === "supply" && action === "receive") return receiveForm(d);
+  if (action === "deliver" && !confirm(`Закрыть отгрузку №${d.id} без приёмки Uzum?`)) return;
   if (action === "cancel" && !confirm("Отменить операцию №" + d.id + "?")) return;
   button.disabled = true;
   try { await api("/api/doc/act", { id: d.id, action }); toast("Готово"); }

@@ -224,8 +224,9 @@ class Sklad:
     def event(self, user_id, doc_id, text: str):
         self.db.run("INSERT INTO events(at,user_id,doc_id,text) VALUES(?,?,?,?)", now(), user_id, doc_id, text)
 
-    def notify(self, text: str):
-        self.db.run("INSERT INTO outbox(at,text) VALUES(?,?)", now(), text)
+    def notify(self, text: str, kind: str = ""):
+        """kind "accept": Uzum acceptance, goes to its own topic if one is chosen."""
+        self.db.run("INSERT INTO outbox(at,text,kind) VALUES(?,?,?)", now(), text, kind)
 
     # ---------------------------------------------------------------- warehouses and products
     def warehouses(self) -> list[dict]:
@@ -515,7 +516,8 @@ class Sklad:
         free = self.balance(pid, wid) - held
         if qty > free:
             note = f" (в резерве {held})" if held else ""
-            raise SkladError(f"«{self.product(pid)['name']}»: свободно {max(free, 0)}, нужно {qty}{note}")
+            raise SkladError(f"«{self.product(pid)['name']}»: на вашем складе свободно {max(free, 0)}, а нужно {qty}{note}. "
+                             "Сначала внесите товар: «Приход»")
 
     def doc(self, doc_id) -> dict:
         d = self.db.one("SELECT d.*, w.name warehouse, w2.name to_warehouse, u.name author, u2.name editor FROM docs d "
@@ -533,10 +535,21 @@ class Sklad:
 
     def docs(self, user: dict, open_only: bool = False, limit: int = 100) -> list[dict]:
         need(user, 1)
-        cond = f"WHERE status IN ({','.join('?' * len(OPEN_STATUSES))})" if open_only else ""
-        args = OPEN_STATUSES if open_only else ()
-        ids = self.db.q(f"SELECT id FROM docs {cond} ORDER BY id DESC LIMIT ?", *args, min(max(limit, 1), 500))
-        return [self.doc(r["id"]) for r in ids]
+        marks = ",".join("?" * len(OPEN_STATUSES))
+        if open_only:
+            ids = self.db.q(f"SELECT id FROM docs WHERE status IN ({marks}) ORDER BY id DESC", *OPEN_STATUSES)
+        else:  # the latest ones, and every unfinished one however old
+            ids = self.db.q(f"SELECT id FROM docs WHERE status IN ({marks}) OR id IN "
+                            "(SELECT id FROM docs ORDER BY id DESC LIMIT ?) ORDER BY id DESC",
+                            *OPEN_STATUSES, min(max(limit, 1), 500))
+        out = [self.doc(r["id"]) for r in ids]
+        linked: dict[int, list] = {}
+        for r in self.db.q("SELECT doc_id, number, shop, status_text, total, accepted, done FROM uzum_invoices "
+                           "WHERE doc_id IS NOT NULL ORDER BY id"):
+            linked.setdefault(r.pop("doc_id"), []).append(r)
+        for d in out:
+            d["invoices"] = linked.get(d["id"], [])
+        return out
 
     def title(self, d: dict) -> str:
         return f"{TYPES[d['type']]} №{d['id']}"
@@ -599,6 +612,15 @@ class Sklad:
                     raise SkladError(f"«{p['name']}»: укажите количество")
                 lines.append((p["id"], qty, defect, bucket))
 
+            if kind == "ship" and data.get("add_missing"):
+                need(user, 2)  # taking goods in is the senior's right, here too
+                short = [{"product_id": pid, "qty": qty - (self.balance(pid, wid) - self.reserved(pid, wid))}
+                         for pid, qty, _, _ in lines]
+                short = [line for line in short if line["qty"] > 0]
+                if short:
+                    self.create_doc(user, {"type": "supply", "arrived": True, "warehouse_id": wid, "lines": short,
+                                           "comment": "Лежало на складе, внесено при отгрузке"})
+
             status = {"supply": "transit", "ship": "planned", "transfer": "planned",
                       "return": "done", "writeoff": "pending", "count": "pending"}[kind]
             if kind == "supply" and data.get("planned"):
@@ -629,6 +651,11 @@ class Sklad:
             if kind == "count" and data.get("apply"):  # the owner corrects the number right away
                 need(user, 3)
                 return self.act(user, doc_id, "approve", {})
+            if kind == "ship" and data.get("sent"):  # handed over: written off now, no buttons to press
+                self.act(user, doc_id, "send", {})
+                if channel != "uzum":  # Uzum ones wait until the warehouse accepts the invoice
+                    self.db.run("UPDATE docs SET status='done' WHERE id=?", doc_id)
+                return self.doc(doc_id)
             who = user["name"]
             if kind == "supply":
                 head = "🚚 Товар в пути" if status == "transit" else "📝 План поставки"
@@ -652,7 +679,7 @@ class Sklad:
         ("supply", "planned"): {"send": 2, "receive": 1, "cancel": 2},
         ("supply", "transit"): {"receive": 1, "cancel": 2},
         ("ship", "planned"): {"send": 1, "cancel": 2},
-        ("ship", "sent"): {"deliver": 1, "cancel": 2},
+        ("ship", "sent"): {"deliver": 2, "cancel": 2},
         ("transfer", "planned"): {"send": 1, "cancel": 2},
         ("transfer", "sent"): {"receive": 1, "cancel": 2},
         ("writeoff", "pending"): {"approve": 2, "cancel": 2},
@@ -667,12 +694,13 @@ class Sklad:
         need(user, 3)
         with self.db.tx():
             d = self.doc(doc_id)
-            if d["status"] not in ("done", "received") or d["type"] not in ("supply", "return", "writeoff", "count", "transfer"):
+            if d["status"] not in ("done", "received") or d["type"] not in ("supply", "ship", "return", "writeoff", "count", "transfer"):
                 raise SkladError(f"{self.title(d)}: эту операцию нельзя отменить")
             moves = self.db.q("SELECT product_id, warehouse_id, bucket, SUM(qty) n FROM moves WHERE doc_id=? "
                               "GROUP BY product_id, warehouse_id, bucket ORDER BY SUM(qty)", d["id"])
             for m in moves:  # raises if the goods have already left the warehouse
                 self._move(d["id"], m["product_id"], m["warehouse_id"], -m["n"], user, m["bucket"])
+            self.db.run("UPDATE uzum_invoices SET doc_id=NULL WHERE doc_id=?", d["id"])
             self.db.run("UPDATE uzum_returns SET doc_id=NULL, work='' WHERE doc_id=?", d["id"])
             self.db.run("UPDATE docs SET status='canceled', client_key=NULL, updated_at=?, updated_by=? WHERE id=?",
                         now(), user["id"], d["id"])
@@ -699,6 +727,7 @@ class Sklad:
                 if d["status"] == "sent":  # goods come back to the warehouse they left
                     for l in d["lines"]:
                         self._move(d["id"], l["product_id"], wid, l["qty"], user)
+                    self.db.run("UPDATE uzum_invoices SET doc_id=NULL WHERE doc_id=?", d["id"])
                 message = f"✖️ {self.title(d)} отменена ({who})"
             elif kind == "supply" and action == "send":
                 status = "transit"
@@ -744,7 +773,8 @@ class Sklad:
                     self.db.run("UPDATE doc_lines SET cost=(SELECT cost FROM products WHERE id=?) WHERE id=?",
                                 l["product_id"], l["id"])
                 where = CHANNELS.get(d["channel"]) if kind == "ship" else d["to_warehouse"]
-                message = f"📤 Отправлено · {self.title(d)} → {where}\n{self._summary(d)}\nОтправил: {who}"
+                note = f"\n💬 {d['comment']}" if d["comment"] else ""
+                message = f"📤 Отправлено · {self.title(d)} → {where}\n{self._summary(d)}{note}\nОтправил: {who}"
             elif kind == "ship" and action == "deliver":
                 status = "done"
                 message = f"✅ {self.title(d)} доставлена ({CHANNELS.get(d['channel'])})"

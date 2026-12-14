@@ -130,7 +130,7 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         user = sklad.check_token(str(form.get("t", "")), "login", consume=True)
         if not user:
             return simple_page("<h1>Ссылка не действует</h1><p>Она одноразовая и живёт 10 минут. "
-                               "Напишите боту /site, чтобы получить новую.</p>")
+                               "Нажмите в боте «Ссылка на сайт», чтобы получить новую.</p>")
         response = web.Response(status=303, headers={"Location": "/"})
         response.set_cookie(COOKIE, sklad.make_token(user["id"], "session", SESSION_TTL), max_age=SESSION_TTL,
                             httponly=True, samesite="Lax", secure=secure, path="/")
@@ -140,7 +140,7 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         """A person's own address: opening it signs in this browser."""
         user = sklad.check_link(request.match_info["key"])
         if not user:
-            return simple_page("<h1>Ссылка не действует</h1><p>Напишите боту /site и откройте новую ссылку.</p>")
+            return simple_page("<h1>Ссылка не действует</h1><p>Нажмите в боте «Ссылка на сайт» и откройте новую ссылку.</p>")
         response = web.Response(body=(STATIC / "index.html").read_bytes(), content_type="text/html", charset="utf-8")
         current = sklad.check_token(request.cookies.get(COOKIE, ""), "session")
         if not current or current["id"] != user["id"]:
