@@ -37,6 +37,8 @@ NOT_SET = ("Кабинет не подключён. В Railway → Variables д�
            "(несколько кабинетов через ;), затем Deploy.")
 BLOCKED = ("Uzum не пускает склад на этот сервер (защита сайта). Обходить защиту программа не будет. "
            "Создайте поставку в кабинете Uzum: она сама появится здесь.")
+BAD_LOGIN = ("В Railway в переменной UZUM_CABINETS вместо логина стоит не телефон и не email. Впишите настоящий "
+             "логин кабинета и пароль, например 901234567:ВашПароль, затем Deploy.")
 NO_ANSWER = "Кабинет Uzum не отвечает. Попробуйте ещё раз через минуту"
 
 
@@ -169,6 +171,8 @@ class SellerCabinet:
         known = self.tokens.get(login)
         if known and time.time() < known[1]:
             return known[0]
+        if "@" not in login and len(re.sub(r"\D", "", login)) < 9:
+            raise CabinetError(BAD_LOGIN)
         until, why = self.refused.get(login, (0, ""))
         if time.time() < until:
             raise CabinetError(why)

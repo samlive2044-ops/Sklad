@@ -72,7 +72,9 @@ async function invoicesPage() {
     h("button", { class: "btn primary wide", type: "button", onclick: () => newSupply() }, "➕ Создать поставку в Uzum"),
     r.uzum?.error ? h("div", { class: "error" }, r.uzum.error) : null,
     ...(list.length ? list : [h("div", { class: "card empty" },
-      "Здесь пусто. Проверьте, что в «Ещё» → «Кабинеты Uzum» добавлен ключ, и нажмите «Обновить из Uzum» в «Остатках».")]),
+      r.uzum?.busy ? h("p", null, "Накладные сейчас загружаются из Uzum. Первый раз это несколько минут, потом обновите страницу.") : null,
+      h("p", null, r.known ? "Поставок с датой впереди пока нет." : "Накладных из Uzum ещё нет."),
+      r.known ? h("p", { class: "sub" }, `Всего накладных из Uzum: ${num(r.known)}. Без даты и с прошедшей датой не показываются.`) : null)]),
   ];
 }
 

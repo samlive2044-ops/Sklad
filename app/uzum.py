@@ -749,7 +749,8 @@ class UzumSync:
 
     def status(self) -> dict:
         db = self.sklad.db
-        return {"enabled": self.enabled, "at": int(db.setting("uzum_at", "0")), "error": db.setting("uzum_error")}
+        return {"enabled": self.enabled, "at": int(db.setting("uzum_at", "0")), "error": db.setting("uzum_error"),
+                "busy": self.lock.locked()}
 
     async def set_fbs(self, user: dict, sku_id, amount) -> int:
         """Change the FBS/DBS quantity of one SKU in the Uzum cabinet. Only on an explicit button press."""
@@ -805,6 +806,14 @@ class UzumSync:
                         self.sklad.db.set_setting(f"shops:{name}", json.dumps(shops, ensure_ascii=False))
                     except Exception:
                         log.warning("shop names of %s not loaded", name)
+                    try:  # supply invoices: the plan and the fact of the acceptance
+                        known = {r["id"]: r for r in self.sklad.db.q("SELECT * FROM uzum_invoices WHERE account=?", name)}
+                        apply_invoices(self.sklad, name, await fetch_invoices(session, token, known))
+                    except UzumError as e:
+                        errors.append(f"{name}, накладные: {e}")
+                    except Exception:
+                        log.exception("invoices of %s failed", name)
+                        errors.append(f"{name}: не удалось загрузить накладные")
                     try:  # sales for the reports; stocks stay even if this fails
                         apply_sales(self.sklad, name, await fetch_sales(session, token, sorted({r["shop_id"] for r in rows})))
                     except UzumError as e:
@@ -820,14 +829,6 @@ class UzumSync:
                     except Exception:
                         log.exception("returns of %s failed", name)
                         errors.append(f"{name}: не удалось загрузить возвраты")
-                    try:  # supply invoices: the plan and the fact of the acceptance
-                        known = {r["id"]: r for r in self.sklad.db.q("SELECT * FROM uzum_invoices WHERE account=?", name)}
-                        apply_invoices(self.sklad, name, await fetch_invoices(session, token, known))
-                    except UzumError as e:
-                        errors.append(f"{name}, накладные: {e}")
-                    except Exception:
-                        log.exception("invoices of %s failed", name)
-                        errors.append(f"{name}: не удалось загрузить накладные")
             if loaded:
                 self.sklad.db.set_setting("uzum_at", now())
             self.sklad.db.set_setting("uzum_error", "; ".join(errors))

@@ -264,7 +264,9 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         return web.json_response(money.purchase(u, q.get("days") or 45))
 
     async def invoices(request):
-        return web.json_response({"invoices": invoice_list(sklad, request["user"]),
+        rows = invoice_list(sklad, request["user"])
+        known = sklad.db.one("SELECT COUNT(*) n FROM uzum_invoices")["n"]
+        return web.json_response({"invoices": rows, "known": known,
                                   "uzum": uzum.status() if uzum else None})
 
     def seller():

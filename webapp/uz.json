@@ -735,7 +735,6 @@
  "Создать поставку в Uzum": "Uzumga yetkazib berish yaratish",
  "Создать поставку": "Yetkazib berish yaratish",
  "Создать поставку в Uzum?": "Uzumga yetkazib berish yaratilsinmi?",
- "Здесь пусто. Проверьте, что в «Ещё» → «Кабинеты Uzum» добавлен ключ, и нажмите «Обновить из Uzum» в «Остатках».": "Bu yer bo‘sh. «Yana» → «Uzum kabinetlari» bo‘limida kalit qo‘shilganini tekshiring va «Qoldiqlar»da «Uzumdan yangilash»ni bosing.",
  "Товары в накладной:": "Yuk xatidagi tovarlar:",
  "сегодня": "bugun",
  "завтра": "ertaga",
@@ -787,5 +786,10 @@
  "Вход работает": "Kirish ishlayapti",
  "{}: Uzum не даёт ключу доступ: {} (ошибка 403)": "{}: Uzum kalitga ruxsat bermayapti: {} (xato 403)",
  "{}: магазин «{}» пропущен, Uzum не даёт к нему доступ (403)": "{}: «{}» do‘koni o‘tkazib yuborildi, Uzum unga ruxsat bermayapti (403)",
- "Дата ещё не выбрана": "Sana hali tanlanmagan"
+ "Дата ещё не выбрана": "Sana hali tanlanmagan",
+ "Накладные сейчас загружаются из Uzum. Первый раз это несколько минут, потом обновите страницу.": "Yuk xatlari Uzumdan yuklanmoqda. Birinchi marta bir necha daqiqa davom etadi, keyin sahifani yangilang.",
+ "Поставок с датой впереди пока нет.": "Hozircha sanasi oldinda bo‘lgan yetkazib berish yo‘q.",
+ "Накладных из Uzum ещё нет.": "Uzumdan hali yuk xati yo‘q.",
+ "Всего накладных из Uzum: {}. Без даты и с прошедшей датой не показываются.": "Uzumdan jami yuk xatlari: {}. Sanasiz va sanasi o‘tganlari ko‘rsatilmaydi.",
+ "В Railway в переменной UZUM_CABINETS вместо логина стоит не телефон и не email. Впишите настоящий логин кабинета и пароль, например 901234567:ВашПароль, затем Deploy.": "Railway’da UZUM_CABINETS o‘zgaruvchisida login o‘rnida telefon ham, email ham yo‘q. Kabinetning haqiqiy logini va parolini yozing, masalan 901234567:Parolingiz, keyin Deploy."
 }
