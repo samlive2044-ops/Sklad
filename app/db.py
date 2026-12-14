@@ -56,6 +56,15 @@ CREATE TABLE IF NOT EXISTS doc_lines (
 CREATE TABLE IF NOT EXISTS moves (       -- the only source of stock balances
     id INTEGER PRIMARY KEY, doc_id INTEGER, product_id INTEGER, warehouse_id INTEGER,
     bucket TEXT, qty INTEGER, created_at INTEGER, user_id INTEGER);
+CREATE TABLE IF NOT EXISTS boxes (       -- where the goods stand; the quantity on the books is in moves
+    id INTEGER PRIMARY KEY, warehouse_id INTEGER, place TEXT DEFAULT '', doc_id INTEGER, received INTEGER,
+    created_by INTEGER, client_key TEXT);
+CREATE TABLE IF NOT EXISTS box_items (
+    box_id INTEGER, product_id INTEGER, qty INTEGER CHECK (qty >= 0), PRIMARY KEY (box_id, product_id));
+CREATE TABLE IF NOT EXISTS box_moves (
+    id INTEGER PRIMARY KEY, box_id INTEGER, product_id INTEGER, doc_id INTEGER, qty INTEGER, user_id INTEGER, at INTEGER);
+CREATE INDEX IF NOT EXISTS box_items_p ON box_items(product_id);
+CREATE INDEX IF NOT EXISTS box_moves_d ON box_moves(doc_id, product_id);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, at INTEGER, user_id INTEGER, doc_id INTEGER, text TEXT);
 CREATE TABLE IF NOT EXISTS outbox (      -- group notifications waiting to be sent by the bot

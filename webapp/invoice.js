@@ -40,7 +40,7 @@ function supplyCard(i, redraw) {
   return h("div", { class: "card supply" + (soon ? " soon" : "") },
     h("div", { class: "head" }, h("b", { class: "when" }, cardTitle(i)),
       h("span", { class: "tag " + (soon ? "red" : color) }, waiting(i) && left !== null ? leftText(left) : label)),
-    h("p", null, "🏢 ", h("b", null, i.account), " · 🏬 ", i.shop),
+    h("p", null, atLeast("owner") ? ["🏢 ", h("b", null, i.account), " · "] : null, "🏬 ", i.shop),
     h("p", { class: "sub" }, [`Накладная №${i.number || "?"}`, label, i.stock && "📍 " + i.stock].filter(Boolean).join(" · ")),
     h("p", null, "📦 ", h("b", null, `${num(i.total)} шт`), i.accepted ? ` · принято ${num(i.accepted)}` : ""),
     supplyGoods(i),
@@ -53,7 +53,7 @@ function supplyCard(i, redraw) {
 
 // an empty list must explain itself: one screenshot of this block is enough to find the reason
 function supplyFacts(f) {
-  if (!f || !f.total || !atLeast("senior")) return null;
+  if (!f || !f.total || !atLeast("owner")) return null;
   return h("div", { class: "card" },
     h("b", null, "Что прислал Uzum"),
     h("p", { class: "sub" }, `Версия склада: ${f.version}`),
@@ -63,7 +63,9 @@ function supplyFacts(f) {
 
 async function invoicesPage() {
   const r = await api("/api/invoices");
-  const inIp = (i) => !state.acc || (i.account === state.acc && (!state.shop || i.shop === state.shop));
+  const inIp = (i) => (!state.acc || i.account === state.acc) && (!state.shop || i.shop === state.shop);
+  const owner = atLeast("owner");
+  const group = (i) => (owner ? `${i.account} · ${i.shop}` : i.shop);
   const all = r.invoices.filter(inIp);
   const open = all.filter(waiting).sort((a, b) => (a.slot || 9e12) - (b.slot || 9e12));
   const ahead = open.filter((i) => i.slot && daysLeft(i.slot) >= 0);
@@ -77,9 +79,9 @@ async function invoicesPage() {
   if (state.inv === "done") list = finished.slice(0, shown).map((i) => supplyCard(i, render));
   else if (state.inv === "shops") {
     const groups = new Map();
-    const ordered = [...open].sort((a, b) => `${a.account} · ${a.shop}`.localeCompare(`${b.account} · ${b.shop}`, "ru"));
+    const ordered = [...open].sort((a, b) => group(a).localeCompare(group(b), "ru"));
     for (const i of ordered.slice(0, shown)) {
-      const key = `${i.account} · ${i.shop}`;
+      const key = group(i);
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(i);
     }
@@ -98,7 +100,7 @@ async function invoicesPage() {
         ahead.length ? h("span", null, `${leftText(daysLeft(ahead[0].slot))} · ${ahead[0].shop}`) : null),
       h("div", { class: "kpi" }, h("span", null, "🔥 В ближайшие 4 дн."), h("strong", null, num(soon.length)),
         h("span", null, `${num(soon.reduce((s, i) => s + i.total, 0))} шт`))),
-    h("div", { class: "actions" }, tab("date", "По дате"), tab("shops", "По ИП и магазинам"), tab("done", "Принятые")),
+    h("div", { class: "actions" }, tab("date", "По дате"), tab("shops", owner ? "По ИП и магазинам" : "По магазинам"), tab("done", "Принятые")),
     h("button", { class: "btn primary wide", type: "button", onclick: () => newSupply() }, "➕ Создать поставку в Uzum"),
     uzumLine(), // when it was loaded, what failed, and «Обновить из Uzum»
     ...(list.length ? list : [h("div", { class: "card empty" },
@@ -118,7 +120,7 @@ async function newSupply(wantShop) {
   const chosen = new Map(), body = h("div"), list = h("div"), total = h("p");
   const start = info.shops.find((s) => s.shop_id === wantShop) ||
     info.shops.find((s) => (!state.acc || s.account === state.acc) && (!state.shop || s.shop === state.shop)) || info.shops[0];
-  const shop = select(info.shops.map((s) => [String(s.shop_id), `${s.account} · ${s.shop}`]), String(start.shop_id),
+  const shop = select(info.shops.map((s) => [String(s.shop_id), atLeast("owner") ? `${s.account} · ${s.shop}` : s.shop]), String(start.shop_id),
     () => { chosen.clear(); search.value = ""; openShop(); });
   const group = h("select", { onchange: () => { chosen.clear(); load(true); } });
   const groupBox = field("Габарит товаров", group);
@@ -179,7 +181,7 @@ async function newSupply(wantShop) {
         }, "btn") : h("span"), cabinetButton() || h("span"));
     }
   }
-  const stepGoods = () => body.replaceChildren(field("ИП и магазин", shop), groupBox, field("Поиск товара", search), list, total,
+  const stepGoods = () => body.replaceChildren(field(atLeast("owner") ? "ИП и магазин" : "Магазин", shop), groupBox, field("Поиск товара", search), list, total,
     submit("Дальше: склад и дата", async () => {
       if (!chosen.size) throw new Error("Впишите количество хотя бы у одного товара");
       await stepDate();
@@ -254,7 +256,7 @@ function writeOffForm(i) {
   const wh = select(state.me.warehouses.map((w) => [String(w.id), w.name]), String(state.warehouse || state.me.warehouses[0].id));
   const fill = h("input", { type: "checkbox" });
   openDialog("Списать со склада",
-    h("p", { class: "sub" }, `Накладная №${i.number} · ${i.account} · ${i.shop} · ${num(i.total)} шт`),
+    h("p", { class: "sub" }, [`Накладная №${i.number}`, atLeast("owner") && i.account, i.shop, `${num(i.total)} шт`].filter(Boolean).join(" · ")),
     state.me.warehouses.length > 1 ? field("С какого склада", wh) : null,
     atLeast("senior") ? h("label", { class: "check" }, fill, " Товар лежит, но не внесён: внести недостающее") : null,
     submit("Списать со склада", async () => {

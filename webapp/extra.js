@@ -242,9 +242,9 @@ function uzumLabel(item, size) {
   return h("div", { class: "sticker", style }, h("div", { class: "side" + (item.code.length > 34 ? " long" : "") }, item.code), qrSvg(item.qr),
     h("div", { class: "side" }, item.barcode.slice(0, -5), h("b", null, item.barcode.slice(-5))));
 }
-function labelPages(chosen, key) {
-  const size = LABEL_SIZES[key];
-  const labels = chosen.flatMap(([item, count]) => Array.from({ length: count }, () => uzumLabel(item, size)));
+function labelPages(chosen, key, make = uzumLabel, sizes = LABEL_SIZES) {
+  const size = sizes[key];
+  const labels = chosen.flatMap(([item, count]) => Array.from({ length: count }, () => make(item, size)));
   if (!size.cols) return [h("style", null, `@page{size:${size.w}mm ${size.h}mm;margin:0}`), ...labels];
   const top = Math.max((297 - size.rows * size.h) / 2, 0), left = Math.max((210 - size.cols * size.w) / 2, 0);
   const sheet = `padding:${top}mm 0 0 ${left}mm;grid-template-columns:repeat(${size.cols},${size.w}mm);grid-auto-rows:${size.h}mm`;

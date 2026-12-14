@@ -9,6 +9,7 @@ import secrets
 import time
 from datetime import datetime, timedelta, timezone
 
+from .boxes import Boxes
 from .db import DB
 
 TZ = timezone(timedelta(hours=5))  # Tashkent
@@ -48,7 +49,7 @@ class Forbidden(SkladError):
     pass
 
 
-VERSION = "4.3"  # shown by /start and on the supplies screen: one screenshot says what is deployed
+VERSION = "4.6"  # shown by /start and on the supplies screen: one screenshot says what is deployed
 
 
 # topics of the warehouse group, in the order they are created; the key is the kind of a notification
@@ -117,7 +118,7 @@ def sku_code(row) -> str:
     return max(full, key=len) if full else short or row.get("sku_title") or ""
 
 
-class Sklad:
+class Sklad(Boxes):
     def __init__(self, db: DB):
         self.db = db
 
@@ -438,6 +439,12 @@ class Sklad:
         for r in self.db.q(f"SELECT * FROM cells WHERE cell<>''{f} ORDER BY warehouse_id", *a):
             cells.setdefault(r["product_id"], []).append(r["cell"])
 
+        places: dict[int, list[str]] = {}  # shelves where the boxes of the product stand
+        f, a = where("b.warehouse_id")
+        for r in self.db.q("SELECT DISTINCT i.product_id, b.place FROM box_items i JOIN boxes b ON b.id=i.box_id "
+                           f"WHERE i.qty>0 AND b.place<>''{f} ORDER BY b.place", *a):
+            places.setdefault(r["product_id"], []).append(r["place"])
+
         images = {r["product_id"]: r["image"] for r in self.db.q(
             "SELECT product_id, MAX(image) image FROM uzum_skus GROUP BY product_id")}
         uzum = {r["product_id"]: r for r in self.db.q(
@@ -478,6 +485,7 @@ class Sklad:
                 "shops": shops.get(pid, []), "uz": by_shop.get(pid, []), "sold": max(sold, 0), "sales_known": sales_known,
                 **names(pid),
                 "category": p["category"], "min_qty": p["min_qty"], "cell": ", ".join(cells.get(pid, [])),
+                "places": ", ".join(places.get(pid, [])),
                 "good": have, "reserve": res, "available": have - res, "inbound": coming,
                 "outbound": leaving.get(pid, 0), "defect": bad.get(pid, 0),
                 # FBS/DBS is what Uzum offers from our own shelf, so it is not added a second time
@@ -515,7 +523,10 @@ class Sklad:
                          "WHERE product_id=? ORDER BY shop", p["id"])
         for u in uzum:
             u["image"] = picture(u["image"])
-        return {"product": p, "places": places, "history": history, "uzum": uzum}
+        boxes = self.db.q("SELECT b.id, b.place, i.qty, w.name warehouse FROM box_items i JOIN boxes b ON b.id=i.box_id "
+                          "JOIN warehouses w ON w.id=b.warehouse_id WHERE i.product_id=? AND i.qty>0 "
+                          "ORDER BY b.received, b.id", p["id"])
+        return {"product": p, "places": places, "history": history, "uzum": uzum, "boxes": boxes}
 
     # ---------------------------------------------------------------- operations
     def _move(self, doc_id: int, pid: int, wid: int, qty: int, user: dict, bucket: str = "good"):
@@ -526,6 +537,8 @@ class Sklad:
             raise SkladError(f"«{self.product(pid)['name']}»: на складе только {have}, нужно {-qty}")
         self.db.run("INSERT INTO moves(doc_id,product_id,warehouse_id,bucket,qty,created_at,user_id) VALUES(?,?,?,?,?,?,?)",
                     doc_id, pid, wid, bucket, qty, now(), user["id"])
+        if bucket == "good":
+            self._boxes_follow(doc_id, pid, wid, qty, user)
 
     def _check_free(self, pid: int, wid: int, qty: int, except_doc: int = 0):
         held = self.reserved(pid, wid, except_doc)

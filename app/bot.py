@@ -93,7 +93,8 @@ def stock_lines(rows: list[dict], lang: str = "ru") -> str:
         extra = [market, tr(f"в пути {r['inbound']}", lang) if r["inbound"] else "",
                  tr(f"резерв {r['reserve']}", lang) if r["reserve"] else "",
                  tr(f"брак {r['defect']}", lang) if r["defect"] else "",
-                 tr(f"ячейка {r['cell']}", lang) if r["cell"] else ""]
+                 tr(f"ячейка {r['cell']}", lang) if r["cell"] else "",
+                 tr(f"полка {r['places']}", lang) if r.get("places") else ""]
         out.append(f"• {r['name']}: {r['good']} {'dona' if uz else 'шт'}" + "".join(f", {e}" for e in extra if e))
     return "\n".join(out)
 
@@ -112,7 +113,12 @@ def invoice_shops(sklad: Sklad, account: str) -> list[dict]:
                       "UNION SELECT shop_id, shop FROM uzum_skus WHERE account=? ORDER BY shop", account, account)
 
 
-def invoice_text(sklad: Sklad, account: str, shop_id: int, lang: str = "ru") -> str:
+def without_ip(text: str) -> str:
+    """The group is read by the staff: the line with the legal entity is left out."""
+    return "\n".join(line for line in text.split("\n") if not line.startswith("ИП: "))
+
+
+def invoice_text(sklad: Sklad, account: str, shop_id: int, lang: str = "ru", show_ip: bool = True) -> str:
     rows = sklad.db.q("SELECT * FROM uzum_invoices WHERE account=? AND shop_id=? ORDER BY created DESC, id DESC",
                       account, shop_id)
     total = len(rows)
@@ -124,7 +130,7 @@ def invoice_text(sklad: Sklad, account: str, shop_id: int, lang: str = "ru") -> 
         if total:
             text = f"Поставок с датой впереди пока нет. Всего накладных этого магазина: {total}."
         return tr(text, lang)
-    out = [tr(f"ИП: {account}", lang), tr(f"Магазин: {rows[0]['shop']}", lang)]
+    out = ([tr(f"ИП: {account}", lang)] if show_ip else []) + [tr(f"Магазин: {rows[0]['shop']}", lang)]
     for r in rows:
         out.append("\n" + tr(MARKS[invoice_state(r)], lang))
         out.append(tr(f"Накладная №{r['number']}", lang) + (f" · {r['created']}" if r["created"] else ""))
@@ -247,6 +253,10 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
             accounts = invoice_accounts(sklad)
             if not accounts:
                 return await reply(message, "Сначала добавьте кабинет Uzum: Ещё → Кабинеты Uzum")
+            if user["role"] != "owner":  # the staff choose a shop at once
+                return await reply(message, "Выберите магазин", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text=s["shop"], callback_data=f"nk:{n}:{s['shop_id']}")]
+                    for n, name in enumerate(accounts) for s in invoice_shops(sklad, name)]))
             await reply(message, "Выберите ИП", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text=name, callback_data=f"nk:{n}")] for n, name in enumerate(accounts)]))
         elif key == "find":
@@ -298,12 +308,14 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
         if int(parts[1]) >= len(accounts):
             return await call.answer(tr("Список изменился, нажмите «Накладные» ещё раз", lang))
         account = accounts[int(parts[1])]
+        if len(parts) == 2 and user["role"] != "owner":
+            return await call.answer(tr("Список изменился, нажмите «Накладные» ещё раз", lang))
         if len(parts) == 2:
             await call.message.answer(tr(f"ИП: {account}", lang), reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text=s["shop"], callback_data=f"nk:{parts[1]}:{s['shop_id']}")]
                 for s in invoice_shops(sklad, account)]))
         else:
-            texts = list(chunks(invoice_text(sklad, account, int(parts[2]), lang)))
+            texts = list(chunks(invoice_text(sklad, account, int(parts[2]), lang, user["role"] == "owner")))
             create = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
                 text=tr("➕ Создать поставку", lang), web_app=WebAppInfo(url=f"{public_url.rstrip('/')}/?invoice={int(parts[2])}"))]]
             ) if public_url.startswith("https://") else None
@@ -579,7 +591,8 @@ async def send_outbox(bot: Bot, sklad: Sklad, owner_id: int | None) -> None:
             return
         try:
             reader = sklad.db.one("SELECT lang FROM users WHERE role='owner' ORDER BY id") or {}
-            for part in chunks(tr(item["text"], reader.get("lang") or "ru")):
+            text = without_ip(item["text"]) if chat else item["text"]
+            for part in chunks(tr(text, reader.get("lang") or "ru")):
                 await bot.send_message(target, part, message_thread_id=int(thread) if chat and thread else None,
                                        link_preview_options=NO_PREVIEW)
         except TelegramRetryAfter as e:
@@ -620,7 +633,7 @@ async def send_acts(bot: Bot, sklad: Sklad, cabinet) -> None:
     number = row["number"] or row["id"]
     try:
         pdf = await cabinet.act(owner, row["id"])
-        caption = (f"🧾 Накладная №{number}\nИП: {row['account']}\nМагазин: {row['shop']}\n"
+        caption = (f"🧾 Накладная №{number}\nМагазин: {row['shop']}\n"
                    f"В накладной: {row['total']} шт")
         if row["slot"]:
             caption += "\nДата поставки: " + datetime.fromtimestamp(row["slot"], TZ).strftime("%d.%m.%Y %H:%M")

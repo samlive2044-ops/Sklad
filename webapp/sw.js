@@ -1,7 +1,7 @@
 "use strict";
 // Keeps the site itself available without internet. Data (/api) is never cached here.
-const CACHE = "sklad-shell-19";
-const SHELL = ["/", "/static/app.css", "/static/app.js", "/static/fx.js", "/static/gsap.min.js", "/static/lenis.min.js", "/static/extra.js", "/static/invoice.js", "/static/i18n.js", "/static/uz.js", "/manifest.webmanifest", "/icon.svg"];
+const CACHE = "sklad-shell-22";
+const SHELL = ["/", "/static/app.css", "/static/app.js", "/static/fx.js", "/static/gsap.min.js", "/static/lenis.min.js", "/static/extra.js", "/static/invoice.js", "/static/boxes.js", "/static/i18n.js", "/static/uz.js", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

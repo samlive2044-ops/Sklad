@@ -415,6 +415,31 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
             d["actions"] = sklad.actions(u, d)
         return web.json_response({"docs": items})
 
+    async def box_list(request):
+        return web.json_response(sklad.boxes(request["user"], request.query.get("warehouse")))
+
+    async def box_one(request):
+        return web.json_response(sklad.box(request["user"], request.query.get("id", "")))
+
+    async def box_add(request):
+        return web.json_response(sklad.add_boxes(request["user"], await body(request)))
+
+    async def box_place(request):
+        data = await body(request)
+        return web.json_response(sklad.move_box(request["user"], data["id"], data.get("place", "")))
+
+    async def box_item(request):
+        data = await body(request)
+        return web.json_response(sklad.set_box_item(request["user"], data["id"], data["product_id"], data["qty"]))
+
+    async def pick(request):
+        return web.json_response(sklad.pick(request["user"], request.query.get("doc", "")))
+
+    async def qr(request):  # pictures for the stickers: box numbers and shelf addresses
+        need(request["user"], 1)
+        codes = [c[:30] for c in request.query.get("codes", "").split(",") if c][:100]
+        return web.json_response({c: qr_rows(c) for c in codes})
+
     async def product_card(request):
         return web.json_response(sklad.card(request["user"], request.query.get("id", "")))
 
@@ -523,6 +548,10 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         web.get("/static/lenis.min.js", page("lenis.min.js", "application/javascript")),
         web.get("/static/extra.js", page("extra.js", "application/javascript")),
         web.get("/static/invoice.js", page("invoice.js", "application/javascript")),
+        web.get("/static/boxes.js", page("boxes.js", "application/javascript")),
+        web.get("/api/boxes", box_list), web.get("/api/box", box_one), web.post("/api/boxes", box_add),
+        web.post("/api/box/place", box_place), web.post("/api/box/item", box_item), web.get("/api/pick", pick),
+        web.get("/api/qr", qr),
         web.get("/static/i18n.js", page("i18n.js", "application/javascript")), web.get("/static/uz.js", dictionary),
         web.post("/api/lang", language), web.post("/api/card-name", card_name),
         web.get("/sw.js", page("sw.js", "application/javascript")), web.get("/photo/{name}", photo),
