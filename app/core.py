@@ -48,7 +48,7 @@ class Forbidden(SkladError):
     pass
 
 
-VERSION = "4.2"  # shown by /start and on the supplies screen: one screenshot says what is deployed
+VERSION = "4.3"  # shown by /start and on the supplies screen: one screenshot says what is deployed
 
 
 # topics of the warehouse group, in the order they are created; the key is the kind of a notification

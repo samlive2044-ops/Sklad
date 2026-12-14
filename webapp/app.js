@@ -79,7 +79,7 @@ const dialog = $("#dialog");
 function openDialog(title, ...content) {
   dialog.replaceChildren(h("div", { class: "head" }, h("h1", null, title),
     h("button", { class: "btn", type: "button", onclick: closeDialog, "aria-label": "Закрыть" }, "Закрыть")), ...content.filter(Boolean));
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) { dialog.showModal(); FX.opened(dialog); }
 }
 function closeDialog() { stopScan(); dialog.close(); }
 dialog.addEventListener("cancel", stopScan);
@@ -859,14 +859,18 @@ function drawNav() {
   $("#nav").replaceChildren(h("b", null, "Склад"), h("small", null, state.me.user.name),
     ...PAGES.filter((p) => !p[2] || atLeast(p[2])).map(([id, label, only, wide]) => h("button", { type: "button", class: only || wide ? "desktop" : null,
       "aria-current": state.page === id ? "page" : null, onclick: () => go(id) },
-      label, id === "tasks" && state.dash.tasks ? h("span", { class: "count" }, state.dash.tasks) : null,
+      FX.icon(id), h("span", { class: "label" }, label), id === "tasks" && state.dash.tasks ? h("span", { class: "count" }, state.dash.tasks) : null,
       id === "returns" && state.returns.waiting.length ? h("span", { class: "count" }, state.returns.waiting.length) : null)),
     langButton("lang"));
 }
-let drawing = 0;
+let drawing = 0, shownView = "";
 async function render() {
   const mine = ++drawing;
   drawNav();
+  // the appearing is for a new screen only, not for every quiet update
+  const view = [state.page, state.inv, state.acc, state.shop].join("|");
+  const fresh = view !== shownView;
+  const waiting = fresh ? setTimeout(() => { if (mine === drawing) $("#main").replaceChildren(FX.skeleton()); }, 200) : 0;
   let content;
   try {
     if (state.page === "stock") content = stockPage();
@@ -879,7 +883,10 @@ async function render() {
     else if (state.page === "history") content = docsPage("История", state.docs, "Операций ещё не было. Приход и расход записываются в разделе «Остатки».", false);
     else content = await morePage();
   } catch (e) { content = [h("div", { class: "error" }, e.message)]; }
-  if (mine === drawing) $("#main").replaceChildren(...content.flat().filter(Boolean));
+  clearTimeout(waiting);
+  if (mine !== drawing) return;
+  $("#main").replaceChildren(...content.flat().filter(Boolean));
+  if (fresh) { shownView = view; FX.enter($("#main")); }
 }
 async function refresh() {
   try {
@@ -894,7 +901,7 @@ async function refresh() {
   }
   await render();
 }
-function go(page) { state.page = page; window.scrollTo(0, 0); render(); }
+function go(page) { state.page = page; FX.top(); render(); }
 async function loadMe() {
   state.me = await api("/api/me");
   // the language chosen in the bot is used when this device has not chosen one yet
