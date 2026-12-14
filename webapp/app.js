@@ -196,15 +196,14 @@ function ipPicker(redraw) {
   if (!accounts.length) return null;
   if (state.acc && !accounts.includes(state.acc)) { state.acc = ""; state.shop = ""; }
   const shops = [...new Set(state.rows.flatMap((r) => (r.uz || []).filter((u) => u[0] === state.acc).map((u) => u[1])))].sort();
-  const choice = (label, on, set) => h("button", { type: "button", class: "btn" + (on ? " primary" : ""), "aria-pressed": String(on),
-    onclick: () => { set(); state.limit = 60; redraw(); } }, label);
+  const list = (label, options, value, set) => {
+    const el = select(options, value, (e) => { set(e.target.value); state.limit = 60; redraw(); });
+    el.setAttribute("aria-label", label);
+    return el;
+  };
   return h("div", { class: "picker" },
-    h("div", { class: "actions", role: "group", "aria-label": "ИП" },
-      choice("Все ИП", !state.acc, () => { state.acc = ""; state.shop = ""; }),
-      accounts.map((a) => choice(a, state.acc === a, () => { state.acc = a; state.shop = ""; }))),
-    state.acc ? h("div", { class: "actions", role: "group", "aria-label": "Магазин" },
-      choice("Все магазины", !state.shop, () => { state.shop = ""; }),
-      shops.map((s) => choice(s, state.shop === s, () => { state.shop = s; }))) : null);
+    list("ИП", [["", "Все ИП"], ...accounts.map((a) => [a, a])], state.acc, (v) => { state.acc = v; state.shop = ""; }),
+    state.acc ? list("Магазин", [["", "Все магазины"], ...shops.map((x) => [x, x])], state.shop, (v) => { state.shop = v; }) : null);
 }
 const mine = (u) => u[0] === state.acc && (!state.shop || u[1] === state.shop);
 // products of the chosen IP or shop, with the Uzum numbers of that IP or shop only
@@ -410,7 +409,6 @@ function stockPage() {
       h("button", { class: "btn", type: "button", onclick: () => go("labels") }, "🏷 Этикетки"),
       h("button", { class: "btn", type: "button", onclick: () => newDoc() }, "Другие операции")),
     ipPicker(render),
-    state.acc ? h("p", { class: "sub" }, "Числа Uzum показаны по выбранному ИП. «Мой склад» общий: товар на полке не делится по ИП.") : null,
     h("div", { class: "kpis" },
       kpi("SKU", d.products, "all"), kpi("На моих складах", d.good, "have"), kpi("В пути к нам", d.inbound, "inbound"),
       kpi("Заканчиваются", d.low, "low", true), kpi("Открытые задания", d.tasks, "tasks"),

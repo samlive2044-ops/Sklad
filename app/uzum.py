@@ -361,7 +361,8 @@ def _product_for(sklad: Sklad, row: dict) -> tuple[int | None, bool]:
 
 ACCEPTED = {"ACCEPTED", "COMPLETED"}
 CANCELED = {"CANCELED", "CANCELLED", "REJECTED", "DELETED"}
-NO_DATE_DAYS = 45
+STALE_DAYS = 45  # older than this and without a date: its contents are not asked for
+INVOICE_PAGES = 60
 LINK_DAYS = 14  # an invoice and our shipment of the same goods are this close in time
 
 
@@ -404,28 +405,48 @@ def invoice_items(products) -> list[dict]:
     return out
 
 
+async def shop_invoices(session, token: str, shop_id) -> list:
+    """All invoices of a shop. One page is not enough: the upcoming ones may be far from the first page."""
+    out, seen = [], set()
+    old = day(now() - 120 * 86400)
+    for page in range(INVOICE_PAGES):
+        items = _as_list(await get(session, token, f"/v1/shop/{shop_id}/invoice", {"page": page, "size": 50}))
+        fresh = [r for r in items if r.get("id") not in seen]
+        seen.update(r.get("id") for r in fresh)
+        out += fresh
+        if len(items) < 50 or not fresh:
+            break
+        dates = [day(r.get("dateCreated")) for r in items]
+        if all(dates) and dates[0] >= dates[-1] and dates[0] < old:
+            break  # newest first, and this whole page is history already
+    return out
+
+
 async def fetch_invoices(session, token: str, known: dict) -> list[dict]:
-    """The latest supply invoices of all shops. Contents are asked only for new or changed ones."""
+    """Supply invoices of all shops. Contents are asked only for new or changed ones that will be shown."""
     shops = await get(session, token, "/v1/shops")
     if isinstance(shops, dict):
         shops = shops.get("payload") or shops.get("shops") or []
     out = []
     old_date = day(now() - 60 * 86400)
+    stale = day(now() - STALE_DAYS * 86400)
     closed, problem = 0, None
     for shop in shops or []:
         try:
-            data = await get(session, token, f"/v1/shop/{shop['id']}/invoice", {"page": 0, "size": 50})
+            data = await shop_invoices(session, token, shop["id"])
         except Refused as e:
             closed, problem = closed + 1, e
             continue
-        for r in _as_list(data):
+        for r in data:
             row = parse_invoice(r, shop)
             before = known.get(row["id"])
             if not before and row["done"] and (row["accepted_at"] or row["created"]) < old_date:
                 continue  # old history is not needed
             changed = not before or before["items"] == "[]" or any(before[k] != row[k]
                                                                    for k in ("status", "total", "accepted", "done"))
-            if changed and not row["canceled"]:
+            # an old invoice nobody is going to see: its contents are not worth a request
+            hidden = not row["done"] and row["created"] and row["created"] < stale and date_passed(row)
+            if changed and not row["canceled"] and not hidden:
                 row["items"] = invoice_items(await get(session, token, f"/v1/shop/{shop['id']}/invoice/products",
                                                        {"invoiceId": row["id"]}))
             out.append(row)
@@ -449,22 +470,23 @@ def invoice_state(row: dict) -> str:
 
 
 def date_passed(row) -> bool:
-    """Uzum has not started on the goods and either the booked day is behind us or, with no day booked, the
-    invoice is old (the same 45 days as in the Uzum bot): the supply leaves the list."""
+    """Uzum has not started on the goods and there is no date ahead: the supply is not shown."""
     if invoice_state(row) != "waiting":
         return False
-    if row["slot"]:
-        return day(row["slot"]) < today()
-    return bool(row["created"]) and row["created"] < day(now() - NO_DATE_DAYS * 86400)
+    return not row["slot"] or day(row["slot"]) < today()
 
 
 def invoice_list(sklad: Sklad, user: dict, limit: int = 300) -> list[dict]:
-    """Supply invoices as the cabinet has them, newest first, with the goods inside."""
+    """Supply invoices with the goods inside, newest first. Those without a date ahead are left out."""
     need(user, 1)
     db = sklad.db
     skus = {r["sku_id"]: r for r in db.q("SELECT sku_id, title, sku_title, uz_sku, barcode, image FROM uzum_skus")}
     out = []
-    for r in db.q("SELECT * FROM uzum_invoices ORDER BY created DESC, id DESC LIMIT ?", limit):
+    for r in db.q("SELECT * FROM uzum_invoices ORDER BY created DESC, id DESC"):
+        if len(out) >= limit:
+            break
+        if date_passed(r):
+            continue
         items = []
         for i in json.loads(r["items"] or "[]"):
             sku = skus.get(i["sku_id"], {})
@@ -473,7 +495,7 @@ def invoice_list(sklad: Sklad, user: dict, limit: int = 300) -> list[dict]:
                           "qty": i["qty"], "accepted": i["accepted"]})
         out.append({k: r[k] for k in ("id", "account", "shop", "number", "status_text", "created", "accepted_at",
                                       "total", "accepted", "doc_id", "shop_id", "slot", "stock")}
-                   | {"state": invoice_state(r), "past": date_passed(r), "items": items})
+                   | {"state": invoice_state(r), "items": items})
     return out
 
 
@@ -571,8 +593,9 @@ def apply_invoices(sklad: Sklad, account: str, rows: list[dict]) -> None:
                 old = twin
             items = json.dumps(r["items"], ensure_ascii=False) if r["items"] is not None else (old or {}).get("items", "[]")
             # finished before the program ever looked: only remembered
-            announced = old["announced"] if old else ("old" if first and r["done"] else "")
-            if not old and not first and not r["done"] and not r["canceled"] and not accepting(r):
+            recent = not r["created"] or r["created"] >= day(now() - 3 * 86400)
+            announced = old["announced"] if old else ("old" if r["done"] and (first or not recent) else "")
+            if not old and not first and recent and not r["done"] and not r["canceled"] and not accepting(r):
                 sklad.notify(f"🧾 Новая накладная в Uzum\nНакладная №{r['number']}\nИП: {account}\n"
                              f"Магазин: {r['shop']}\nВ накладной: {r['total']} шт", "accept")
                 announced = "new"

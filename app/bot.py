@@ -25,7 +25,7 @@ HELP = "Пользуйтесь кнопками внизу. Чтобы найт�
 BUTTONS = {"app": "📦 Склад", "find": "🔍 Найти товар", "low": "⚠️ Заканчивается", "returns": "↩️ Возвраты",
            "tasks": "📋 Задания", "transit": "🚚 В пути", "summary": "📊 Сводка", "site": "🔗 Ссылка на сайт",
            "uzum": "🟣 Кабинеты Uzum", "invoices": "🧾 Накладные"}
-ROWS = (("app", "find"), ("invoices", "tasks"), ("returns", "low"), ("transit", "summary"), ("site",))
+ROWS = (("invoices", "tasks"), ("returns", "low"), ("transit", "find"), ("summary", "site"))
 SWITCH = {"ru": "🌐 O‘zbekcha", "uz": "🌐 Русский"}
 PRESSED = {tr(label, lang): key for key, label in BUTTONS.items() for lang in ("ru", "uz")}
 PRESSED.update({label: "lang" for label in SWITCH.values()})

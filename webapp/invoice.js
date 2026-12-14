@@ -42,7 +42,7 @@ function supplyCard(i, redraw) {
 async function invoicesPage() {
   const r = await api("/api/invoices");
   const inIp = (i) => !state.acc || (i.account === state.acc && (!state.shop || i.shop === state.shop));
-  const all = r.invoices.filter((i) => inIp(i) && !i.past); // a passed date is not shown
+  const all = r.invoices.filter(inIp);
   const open = all.filter(waiting).sort((a, b) => (a.slot || 9e12) - (b.slot || 9e12));
   const ahead = open.filter((i) => i.slot && daysLeft(i.slot) >= 0);
   const soon = ahead.filter((i) => daysLeft(i.slot) <= 4);
