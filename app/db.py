@@ -79,7 +79,7 @@ COLUMNS = {  # added after version 1: CREATE TABLE above does not change a table
                   "uz_title_uz TEXT DEFAULT ''", "variant_uz TEXT DEFAULT ''"],
     "uzum_returns": ["work TEXT DEFAULT ''"],
     "users": ["lang TEXT DEFAULT ''"],
-    "outbox": ["kind TEXT DEFAULT ''"],
+    "outbox": ["kind TEXT DEFAULT ''", "tries INTEGER DEFAULT 0", "next_at INTEGER DEFAULT 0"],
 }
 
 
@@ -98,6 +98,11 @@ class DB:
             for column in columns:
                 if column.split()[0] not in have:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+        # dates saved before 4.2 as «30.10.2024» sorted by the day of the month: rewritten as 2024-10-30
+        for table, column in (("uzum_invoices", "created"), ("uzum_invoices", "accepted_at"),
+                              ("uzum_returns", "created"), ("uzum_returns", "paid_from")):
+            self.conn.execute(f"UPDATE {table} SET {column}=substr({column},7,4)||'-'||substr({column},4,2)||'-'||"
+                              f"substr({column},1,2) WHERE {column} GLOB '[0-3][0-9].[01][0-9].2[0-9][0-9][0-9]*'")
         if not self.one("SELECT 1 FROM warehouses"):
             self.run("INSERT INTO warehouses(name) VALUES (?)", "Основной склад")
         self._depth = 0

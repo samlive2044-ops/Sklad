@@ -286,7 +286,8 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         return web.json_response({"bot": bot_name, "connected": bool(chat or sklad.db.setting("group_chat")),
                                   "title": sklad.db.setting("topics_title") if chat else "",
                                   "topics": [name for kind, name in TOPICS if kind in topics],
-                                  "acts": bool(cabinet and cabinet.enabled)})
+                                  "acts": bool(cabinet and cabinet.enabled),
+                                  "error": sklad.db.setting("tg_error") or ""})
 
     async def group_test(request):
         need(request["user"], 3)
@@ -482,7 +483,10 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         if not user:
             return simple_page("<h1>Ссылка не действует</h1><p>Нажмите «Скачать» ещё раз.</p>")
         if kind == "act":
-            pdf = await seller().act(user, request.query.get("id"))
+            try:  # opened by the browser itself: the reason must be a page, not {"error": ...}
+                pdf = await seller().act(user, request.query.get("id"))
+            except SkladError as e:
+                return simple_page(f"<h1>Акт не получен</h1><p>{html.escape(str(e))}</p>")
             sklad.db.run("UPDATE uzum_invoices SET act_state=1, act_tries=0, act_at=0 WHERE id=? AND act_state<>2",
                          as_int(request.query.get("id"), "Накладная", 1))  # once: the group gets it too
             return web.Response(body=pdf, headers={"Content-Type": "application/pdf",

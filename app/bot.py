@@ -8,7 +8,7 @@ from datetime import datetime
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.exceptions import TelegramAPIError, TelegramMigrateToChat, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramMigrateToChat, TelegramNetworkError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -115,9 +115,15 @@ def invoice_shops(sklad: Sklad, account: str) -> list[dict]:
 def invoice_text(sklad: Sklad, account: str, shop_id: int, lang: str = "ru") -> str:
     rows = sklad.db.q("SELECT * FROM uzum_invoices WHERE account=? AND shop_id=? ORDER BY created DESC, id DESC",
                       account, shop_id)
-    rows = [r for r in rows if not date_passed(r)][:10]
+    total = len(rows)
+    rows = [r for r in rows if not date_passed(r)]
+    ahead = sorted((r for r in rows if invoice_state(r) in ("waiting", "accepting")), key=lambda r: r["slot"] or 9e12)
+    rows = ahead[:15] + [r for r in rows if r not in ahead][:max(10 - len(ahead), 3)]
     if not rows:
-        return tr("В этом магазине накладных пока нет. Они загружаются из Uzum раз в 30 минут.", lang)
+        text = "В этом магазине накладных пока нет. Они загружаются из Uzum раз в 30 минут."
+        if total:
+            text = f"Поставок с датой впереди пока нет. Всего накладных этого магазина: {total}."
+        return tr(text, lang)
     out = [tr(f"ИП: {account}", lang), tr(f"Магазин: {rows[0]['shop']}", lang)]
     for r in rows:
         out.append("\n" + tr(MARKS[invoice_state(r)], lang))
@@ -372,6 +378,7 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
             await reply(message, "Добавьте меня в группу склада и напишите там /sklad.")
             return
         sklad.db.set_setting("topics_chat", "")
+        sklad.db.run("UPDATE uzum_invoices SET act_state=0 WHERE act_state=1")  # no flood of old acts
         sklad.db.set_setting("group_chat", message.chat.id)
         sklad.db.set_setting("group_thread", message.message_thread_id if message.is_topic_message else "")
         await reply(message, "Готово. Уведомления склада будут приходить сюда.")
@@ -401,7 +408,7 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
                                  "и напишите /group ещё раз.")
             return
         lang = user.get("lang") or "ru"
-        same = sklad.db.setting("topics_chat") == str(message.chat.id)
+        same = str(message.chat.id) in (sklad.db.setting("topics_of"), sklad.db.setting("topics_chat"))
         topics = json.loads(sklad.db.setting("topics") or "{}") if same else {}
         failed = False
         for kind, name in TOPICS:
@@ -417,6 +424,7 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
         if topics:  # kept even if not all were made, so that a second try does not repeat them
             sklad.db.set_setting("topics", json.dumps(topics))
             sklad.db.set_setting("topics_chat", message.chat.id)
+            sklad.db.set_setting("topics_of", message.chat.id)
             sklad.db.set_setting("topics_title", message.chat.title or "")
             sklad.db.run("UPDATE uzum_invoices SET act_state=0 WHERE act_state=1")  # no flood of old acts
         if failed:
@@ -563,7 +571,8 @@ def destination(sklad: Sklad, kind: str) -> tuple:
 
 async def send_outbox(bot: Bot, sklad: Sklad, owner_id: int | None) -> None:
     """Deliver queued notifications one by one; a message is marked sent only after Telegram accepted it."""
-    for item in sklad.db.q("SELECT * FROM outbox WHERE sent=0 ORDER BY id LIMIT 10"):
+    for item in sklad.db.q("SELECT * FROM outbox WHERE sent=0 AND next_at<=? ORDER BY id LIMIT 10",
+                           int(datetime.now().timestamp())):
         where, chat, thread = destination(sklad, item["kind"])
         target = int(chat) if chat else owner_id
         if not target:
@@ -586,10 +595,15 @@ async def send_outbox(bot: Bot, sklad: Sklad, owner_id: int | None) -> None:
                 sklad.db.set_setting("topics", json.dumps(topics))
                 return
             log.warning("notification %s not sent: %s", item["id"], e)
-            if sklad.db.one("SELECT at FROM outbox WHERE id=?", item["id"])["at"] < datetime.now().timestamp() - 86400:
-                sklad.db.run("UPDATE outbox SET sent=2 WHERE id=?", item["id"])  # give up after a day
-            return
+            sklad.db.set_setting("tg_error", f"{datetime.now(TZ):%d.%m %H:%M} {str(e)[:200]}")
+            if isinstance(e, TelegramNetworkError):  # no connection: everything waits, nothing is counted
+                return
+            tries = item["tries"] + 1
+            sklad.db.run("UPDATE outbox SET tries=?, next_at=?, sent=? WHERE id=?", tries,
+                         int(datetime.now().timestamp()) + 60 * tries, 2 if tries >= 50 else 0, item["id"])
+            continue
         sklad.db.run("UPDATE outbox SET sent=1 WHERE id=?", item["id"])
+        sklad.db.set_setting("tg_error", "")
         await asyncio.sleep(3)  # Telegram allows about 20 messages a minute in a group
 
 
@@ -613,7 +627,7 @@ async def send_acts(bot: Bot, sklad: Sklad, cabinet) -> None:
         await bot.send_document(int(chat), BufferedInputFile(pdf, f"akt-{number}.pdf"),
                                 caption=tr(caption, owner.get("lang") or "ru"),
                                 message_thread_id=int(thread) if thread else None)
-    except (SkladError, TelegramAPIError, ConnectionError, asyncio.TimeoutError, aiohttp.ClientError) as e:
+    except Exception as e:  # whatever it was, this act waits and the next one gets its turn
         tries = row["act_tries"] + 1
         log.warning("act of invoice %s not sent (try %s): %s", number, tries, e)
         sklad.db.run("UPDATE uzum_invoices SET act_state=?, act_tries=?, act_at=? WHERE id=?",
@@ -627,19 +641,27 @@ async def send_acts(bot: Bot, sklad: Sklad, cabinet) -> None:
 async def background(bot: Bot | None, sklad: Sklad, owner_id: int | None, data_dir, summary_hour: int,
                      send_backup: bool = True, cabinet=None) -> None:
     while True:
-        try:
-            now = datetime.now(TZ)
-            day = now.strftime("%Y-%m-%d")
+        now = datetime.now(TZ)
+        day = now.strftime("%Y-%m-%d")
+
+        async def daily():
             if sklad.db.setting("backup_day") != day:
                 sklad.db.backup(data_dir / "backups")
                 sklad.db.run("DELETE FROM outbox WHERE sent<>0 AND at<?", int(now.timestamp()) - 30 * 86400)
                 sklad.db.set_setting("backup_day", day)
+
+        async def summary():
+            if bot and now.hour >= summary_hour and sklad.db.setting("summary_day") != day:
+                sklad.notify(sklad.summary_text())
+                sklad.db.set_setting("summary_day", day)
+
+        async def messages():
             if bot:
-                if now.hour >= summary_hour and sklad.db.setting("summary_day") != day:
-                    sklad.notify(sklad.summary_text())
-                    sklad.db.set_setting("summary_day", day)
                 await send_outbox(bot, sklad, owner_id)
                 await send_acts(bot, sklad, cabinet)
+
+        async def weekly():
+            if bot:
                 sent = int(sklad.db.setting("backup_sent", "0"))
                 if send_backup and owner_id and now.timestamp() - sent > 7 * 86400 and now.hour >= summary_hour:
                     copy = sklad.db.export(data_dir / "backups")
@@ -648,8 +670,12 @@ async def background(bot: Bot | None, sklad: Sklad, owner_id: int | None, data_d
                     sklad.db.set_setting("backup_sent", int(now.timestamp()))  # once a week even if it fails
                     await bot.send_document(owner_id, BufferedInputFile(content, copy.name),
                                             caption="Еженедельная копия базы склада. Храните её у себя.")
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("background job failed")
+
+        for job in (daily, summary, messages, weekly):
+            try:
+                await job()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("background job %s failed", job.__name__)
         await asyncio.sleep(5)

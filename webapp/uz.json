@@ -828,5 +828,14 @@
  "✅ Проверка группы склада": "✅ Ombor guruhi tekshiruvi",
  "Готово. Уведомления склада будут приходить по темам этой группы.": "Tayyor. Ombor bildirishnomalari shu guruh mavzulariga keladi.",
  "Группа с темами отключена.": "Mavzuli guruh uzildi.",
- "Дата поставки: {}": "Yetkazish sanasi: {}"
+ "Дата поставки: {}": "Yetkazish sanasi: {}",
+ "Uzum прислал пустой список товаров, прежние остатки оставлены": "Uzum bo‘sh tovarlar ro‘yxatini yubordi, avvalgi qoldiqlar saqlab qolindi",
+ "магазин «{}» не обновлён: {}": "«{}» do‘koni yangilanmadi: {}",
+ "не удалось прочитать накладных: {}": "o‘qib bo‘lmagan yuk xatlari: {}",
+ "не загружен состав накладных: {}, повторим при следующем обновлении": "tarkibi yuklanmagan yuk xatlari: {}, keyingi yangilashda qayta urinamiz",
+ "Поставок с датой впереди пока нет. Всего накладных этого магазина: {}.": "Oldinda sanasi bor yetkazmalar hozircha yo‘q. Shu do‘konning jami yuk xatlari: {}.",
+ "Принята {}": "{} qabul qilingan",
+ "Создана {}": "{} yaratilgan",
+ "Последняя ошибка Telegram: {}": "Telegramning oxirgi xatosi: {}",
+ "Акт не получен": "Dalolatnoma olinmadi"
 }

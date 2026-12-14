@@ -152,12 +152,13 @@ async def fetch_account(session, token: str) -> list[dict]:
         last = newest
 
     rows = []
-    skipped, problem = {}, None
+    skipped, failed, problem = {}, {}, None
     for shop in shops or []:
         try:
             products = await shop_products(session, token, shop["id"], "ru-RU")
-        except Refused as e:  # one closed shop must not hide the others
+        except UzumError as e:  # one closed or failing shop must not hide the others
             skipped[shop["id"]] = clean(shop.get("name") or shop["id"], 80)
+            failed[shop["id"]] = "" if isinstance(e, Refused) else str(e)
             problem = e
             continue
         uzbek = {}
@@ -194,7 +195,8 @@ async def fetch_account(session, token: str) -> list[dict]:
                     })
     if shops and len(skipped) == len(shops):
         raise problem
-    notes = [f"магазин «{name}» пропущен, Uzum не даёт к нему доступ (403)" for name in skipped.values()]
+    notes = [f"магазин «{name}» не обновлён: {failed[i]}" if failed[i]
+             else f"магазин «{name}» пропущен, Uzum не даёт к нему доступ (403)" for i, name in skipped.items()]
     if no_fbs and any(r["fbs"] for r in rows):
         notes.append("Uzum не даёт ключу список FBS (403), цифры FBS взяты из карточек товаров")
     return Stocks(rows, skipped, notes)
@@ -238,11 +240,14 @@ async def fetch_returns(session, token: str, known: dict) -> list[dict]:
                 before = known.get(r["id"])
                 if status != "CANCELED" and (not before or before["status"] != status or before["items"] == "[]") \
                         and not (before and (before["hidden"] or before["doc_id"])):
-                    detail = await get(session, token, f"/v1/shop/{shop['id']}/return/{r['id']}")
-                    detail = detail.get("payload", detail) or {}
-                    row["items"] = [{"sku_id": i["skuId"], "qty": int(i.get("amount") or 0),
-                                     "title": clean(i.get("skuTitle") or i.get("productTitle") or i["skuId"], 160)}
-                                    for i in detail.get("returnItems") or []]
+                    try:
+                        detail = await get(session, token, f"/v1/shop/{shop['id']}/return/{r['id']}")
+                        detail = detail.get("payload", detail) or {}
+                        row["items"] = [{"sku_id": i["skuId"], "qty": int(i.get("amount") or 0),
+                                         "title": clean(i.get("skuTitle") or i.get("productTitle") or i["skuId"], 160)}
+                                        for i in detail.get("returnItems") or []]
+                    except UzumError as e:  # its goods come next time
+                        log.warning("goods of return %s not loaded: %s", r["id"], e)
                 out.append(row)
             if len(items) < 50:
                 break
@@ -258,6 +263,11 @@ async def fetch_sales(session, token: str, shop_ids: list, days: int = 30) -> li
 
     def seconds(item):
         date = item.get("date")
+        if isinstance(date, str) and date.strip():
+            try:
+                return datetime.strptime(day(date), "%Y-%m-%d").replace(tzinfo=TZ).timestamp()
+            except ValueError:
+                return None
         if not isinstance(date, (int, float)):
             return None
         return date / 1000 if date > 10**11 else date
@@ -448,6 +458,7 @@ async def fetch_invoices(session, token: str, known: dict) -> list[dict]:
     old_date = day(now() - 60 * 86400)
     stale = day(now() - STALE_DAYS * 86400)
     closed, problem, notes = 0, None, []
+    unread = no_goods = 0
     for shop in shops or []:
         try:
             data = await shop_invoices(session, token, shop["id"])
@@ -457,7 +468,12 @@ async def fetch_invoices(session, token: str, known: dict) -> list[dict]:
                 notes.append(f"накладные магазина «{clean(shop.get('name'), 80)}»: {e}")
             continue
         for r in data:
-            row = parse_invoice(r, shop)
+            try:
+                row = parse_invoice(r, shop)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                log.exception("an invoice could not be read")
+                unread += 1
+                continue
             before = known.get(row["id"])
             if not before and row["done"] and (row["accepted_at"] or row["created"]) < old_date:
                 continue  # old history is not needed
@@ -471,16 +487,23 @@ async def fetch_invoices(session, token: str, known: dict) -> list[dict]:
                     row["items"] = invoice_items(await get(session, token, f"/v1/shop/{shop['id']}/invoice/products",
                                                            {"invoiceId": row["id"]}))
                 except UzumError as e:  # the invoice and its date are still shown, its goods come next time
+                    no_goods += 1
                     log.warning("goods of invoice %s not loaded: %s", row["id"], e)
             out.append(row)
     if shops and closed == len(shops):
         raise problem
+    if unread:
+        notes.append(f"не удалось прочитать накладных: {unread}")
+    if no_goods:
+        notes.append(f"не загружен состав накладных: {no_goods}, повторим при следующем обновлении")
     return Stocks(out, notes=notes)
 
 
 def accepting(row: dict) -> bool:
     """The warehouse has started to count the goods."""
     text = f"{row['status_text']} {row['status']}".lower().replace("ё", "е")
+    if not row["accepted"] and any(w in text for w in ("ожида", "wait", "kutil")):
+        return False
     return not row["done"] and (row["accepted"] > 0 or any(w in text for w in ("приемк", "accept", "receiv"))
                                 or ("qabul" in text and "jarayon" in text)
                                 or ("прием" in text and any(w in text for w in ("процесс", "идет", "на при"))))
@@ -522,12 +545,14 @@ def invoice_list(sklad: Sklad, user: dict, limit: int = 300) -> list[dict]:
     need(user, 1)
     db = sklad.db
     skus = {r["sku_id"]: r for r in db.q("SELECT sku_id, title, sku_title, uz_sku, barcode, image FROM uzum_skus")}
-    out = []
+    out, finished = [], 0
     for r in db.q("SELECT * FROM uzum_invoices ORDER BY created DESC, id DESC"):
-        if len(out) >= limit:
-            break
         if date_passed(r):
             continue
+        if invoice_state(r) not in ("waiting", "accepting"):  # the limit is for history, never for what is ahead
+            if finished >= limit:
+                continue
+            finished += 1
         items = []
         for i in json.loads(r["items"] or "[]"):
             sku = skus.get(i["sku_id"], {})
@@ -687,6 +712,8 @@ def apply(sklad: Sklad, account: str, rows: list[dict]) -> dict:
     gone = []
     with db.tx():
         old = {r["sku_id"]: r for r in db.q("SELECT * FROM uzum_skus WHERE account=?", account)}
+        if not rows and any(r["shop_id"] not in getattr(rows, "skipped", ()) for r in old.values()):
+            raise UzumError("Uzum прислал пустой список товаров, прежние остатки оставлены")
         for row in rows:
             before = old.pop(row["sku_id"], None) or db.one("SELECT * FROM uzum_skus WHERE sku_id=?", row["sku_id"])
             pid = before["product_id"] if before else None
@@ -842,6 +869,7 @@ class UzumSync:
                         log.exception("invoices of %s failed", name)
                         supplies[name] = [f"{name}: не удалось загрузить накладные"]
                 for name, token in self.accounts:
+                    errors += supplies.pop(name, [])
                     try:
                         rows = await self.fetch(session, token)
                         if (name, token) not in self.accounts:  # removed while it was loading
@@ -863,7 +891,6 @@ class UzumSync:
                         self.sklad.db.set_setting(f"shops:{name}", json.dumps(shops, ensure_ascii=False))
                     except Exception:
                         log.warning("shop names of %s not loaded", name)
-                    errors += supplies.get(name, [])
                     if self.sklad.db.setting(f"invoices_from:{name}"):
                         try:  # the goods are known now: tie the invoices to our shipments
                             apply_invoices(self.sklad, name, [])

@@ -12,13 +12,25 @@ const leftText = (n) => (n === 0 ? "сегодня" : n === 1 ? "завтра" :
 const STATE_TAG = { waiting: ["Ждёт приёмки", "amber"], accepting: ["Uzum принимает", "amber"], done: ["Принята", "green"],
   short: ["Принята не полностью", "red"], canceled: ["Отменена", ""] };
 const waiting = (i) => i.state === "waiting" || i.state === "accepting";
+const isoDay = (text) => String(text || "").split("-").reverse().join(".");
+const finishedDay = (i) => i.accepted_at || i.created || "";
+function cardTitle(i) {
+  if (waiting(i)) return i.slot ? slotText(i.slot) : "Дата ещё не выбрана";
+  if (i.accepted_at) return `Принята ${isoDay(i.accepted_at)}`;
+  return i.created ? `Создана ${isoDay(i.created)}` : STATE_TAG[i.state][0];
+}
 
 function supplyGoods(i) {
   if (!i.items.length) return h("p", { class: "sub" }, "Состав накладной ещё не загружен.");
-  return h("details", { class: "goods" },
+  const box = h("details", { class: "goods" },
     h("summary", null, h("span", { class: "thumbs" }, i.items.slice(0, 4).map((x) => thumb(x.image, x.name, "thumb"))),
-      h("span", null, "Товары в накладной: ", h("b", null, i.items.length))),
-    table(["Товар", "Штрихкод", "План", "Факт"], i.items.map((x) => [named(x.image, x.name), x.barcode, x.qty, x.accepted]), ""));
+      h("span", null, "Товары в накладной: ", h("b", null, i.items.length))));
+  box.addEventListener("toggle", () => {
+    if (box.open && box.children.length < 2) {
+      box.append(table(["Товар", "Штрихкод", "План", "Факт"], i.items.map((x) => [named(x.image, x.name), x.barcode, x.qty, x.accepted]), ""));
+    }
+  });
+  return box;
 }
 
 function supplyCard(i, redraw) {
@@ -26,7 +38,7 @@ function supplyCard(i, redraw) {
   const soon = waiting(i) && left !== null && left <= 2;
   const [label, color] = STATE_TAG[i.state];
   return h("div", { class: "card supply" + (soon ? " soon" : "") },
-    h("div", { class: "head" }, h("b", { class: "when" }, i.slot ? slotText(i.slot) : "Дата ещё не выбрана"),
+    h("div", { class: "head" }, h("b", { class: "when" }, cardTitle(i)),
       h("span", { class: "tag " + (soon ? "red" : color) }, waiting(i) && left !== null ? leftText(left) : label)),
     h("p", null, "🏢 ", h("b", null, i.account), " · 🏬 ", i.shop),
     h("p", { class: "sub" }, [`Накладная №${i.number || "?"}`, label, i.stock && "📍 " + i.stock].filter(Boolean).join(" · ")),
@@ -57,19 +69,27 @@ async function invoicesPage() {
   const ahead = open.filter((i) => i.slot && daysLeft(i.slot) >= 0);
   const soon = ahead.filter((i) => daysLeft(i.slot) <= 4);
   const tab = (id, label) => h("button", { type: "button", class: "btn" + (state.inv === id ? " primary" : ""),
-    "aria-pressed": String(state.inv === id), onclick: () => { state.inv = id; render(); } }, label);
+    "aria-pressed": String(state.inv === id), onclick: () => { state.inv = id; state.invShown = 30; render(); } }, label);
+  const shown = state.invShown || 30;
+  const finished = all.filter((i) => !waiting(i)).sort((a, b) => finishedDay(b).localeCompare(finishedDay(a)));
+  const count = state.inv === "done" ? finished.length : open.length;
   let list;
-  if (state.inv === "done") list = all.filter((i) => !waiting(i)).map((i) => supplyCard(i, render));
+  if (state.inv === "done") list = finished.slice(0, shown).map((i) => supplyCard(i, render));
   else if (state.inv === "shops") {
     const groups = new Map();
-    for (const i of open) {
+    const ordered = [...open].sort((a, b) => `${a.account} · ${a.shop}`.localeCompare(`${b.account} · ${b.shop}`, "ru"));
+    for (const i of ordered.slice(0, shown)) {
       const key = `${i.account} · ${i.shop}`;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(i);
     }
-    list = [...groups].sort((a, b) => a[0].localeCompare(b[0], "ru"))
+    list = [...groups]
       .flatMap(([name, items]) => [h("h2", null, name), ...items.map((i) => supplyCard(i, render))]);
-  } else list = open.map((i) => supplyCard(i, render));
+  } else list = open.slice(0, shown).map((i) => supplyCard(i, render));
+  if (count > shown) {
+    list.push(h("button", { class: "btn wide", type: "button", onclick: () => { state.invShown = shown + 30; render(); } },
+      `Показать ещё (${num(count - shown)})`));
+  }
   return [
     h("div", { class: "head" }, h("h1", null, "Поставки на склад")),
     ipPicker(render),
@@ -138,7 +158,8 @@ async function newSupply(wantShop) {
       if (fresh) list.replaceChildren(); else list.lastChild?.remove();
       list.append(...r.rows.map(skuRow));
       if (fresh && !r.rows.length) list.append(h("p", { class: "sub" }, "Ничего не найдено."));
-      list.append(r.more ? h("button", { class: "btn", type: "button", onclick: () => load(false) }, "Показать ещё") : h("span"));
+      list.append(r.more ? h("button", { class: "btn", type: "button",
+        onclick: (e) => { e.target.disabled = true; load(false); } }, "Показать ещё") : h("span"));
     } catch (e) { if (mineAsk === asked) list.replaceChildren(h("div", { class: "error" }, e.message)); }
     count();
   }
@@ -174,13 +195,19 @@ async function newSupply(wantShop) {
     const off = h("input", { type: "checkbox" }), fill = h("input", { type: "checkbox" });
     off.checked = true;
     const comment = h("input", { maxlength: "200", placeholder: "например, 5 коробок" });
+    let askedDates = 0;
     async function dates() {
+      const mine = ++askedDates;
       slot.replaceChildren(h("option", { value: "" }, "Загружаю даты…"));
       try {
         const { slots } = await api("/api/cabinet/slots", { shop_id: shopId, items, stock_id: stock.value });
+        if (mine !== askedDates) return;
         slot.replaceChildren(...(slots.length ? slots.map((s) => h("option", { value: s.from }, `${s.date} ${s.time}`))
           : [h("option", { value: "" }, "Свободных дат нет")]));
-      } catch (e) { slot.replaceChildren(h("option", { value: "" }, "Даты не загрузились")); toast(e.message); }
+      } catch (e) {
+        if (mine !== askedDates) return;
+        slot.replaceChildren(h("option", { value: "" }, "Даты не загрузились")); toast(e.message);
+      }
     }
     body.replaceChildren(
       table(["Товар", "Штук"], [...chosen.values()].map((c) => [c.name, c.qty]), ""),
@@ -269,6 +296,7 @@ async function groupForm() {
   openDialog("Группа уведомлений",
     h("p", null, g.connected ? "Группа подключена." : "Группа не подключена."),
     g.title ? h("p", null, h("b", null, g.title)) : null,
+    g.error ? h("div", { class: "error" }, `Последняя ошибка Telegram: ${g.error}`) : null,
     g.topics.length ? h("ul", null, g.topics.map((name) => h("li", null, name))) : null,
     h("h2", null, "Как подключить"),
     h("ol", null, [

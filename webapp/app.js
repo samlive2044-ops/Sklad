@@ -31,8 +31,11 @@ const atLeast = (r) => ({ worker: 1, senior: 2, owner: 3 })[role()] >= ({ worker
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
 
 let toastTimer;
+const toastBox = $("#toast");
 function toast(text) {
-  const t = $("#toast");
+  const t = toastBox;
+  // an open dialog covers the whole page, so the message has to be inside it
+  (document.querySelector("dialog[open]") || document.body).append(t);
   t.textContent = text; t.classList.add("on");
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("on"), 3500);
 }
@@ -916,7 +919,8 @@ setInterval(async () => {
   try {
     const [docs, returns] = await Promise.all([api("/api/docs"), api("/api/returns")]);
     const next = JSON.stringify([docs.docs.map((d) => [d.id, d.status]), returns.waiting.map((r) => [r.id, r.status])]);
-    if (next !== signature) { signature = next; await refresh(); }
+    if (!signature) signature = next; // the first look: the page already shows this
+    else if (next !== signature) { signature = next; await refresh(); }
   } catch { /* the next tick tries again */ }
 }, 10000);
 

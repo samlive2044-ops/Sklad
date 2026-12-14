@@ -48,7 +48,7 @@ class Forbidden(SkladError):
     pass
 
 
-VERSION = "4.1"  # shown by /start and on the supplies screen: one screenshot says what is deployed
+VERSION = "4.2"  # shown by /start and on the supplies screen: one screenshot says what is deployed
 
 
 # topics of the warehouse group, in the order they are created; the key is the kind of a notification
@@ -95,6 +95,9 @@ def day(value) -> str:
     if text.isdigit() and len(text) >= 9:
         stamp = int(text)
         return datetime.fromtimestamp(stamp / 1000 if stamp > 10**11 else stamp, TZ).strftime("%Y-%m-%d")
+    dotted = re.match(r"(\d{2})\.(\d{2})\.(\d{4})", text)  # Uzum also writes «30.10.2024»
+    if dotted:
+        return "-".join(reversed(dotted.groups()))
     return text[:10]
 
 
