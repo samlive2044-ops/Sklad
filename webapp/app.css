@@ -140,3 +140,4 @@ dialog::backdrop{background:#0f172a80}
 .sku-pick .what{display:flex;gap:10px;align-items:flex-start}.sku-pick .what>div{min-width:0;overflow-wrap:anywhere}
 .card .line.amounts,.sku-pick .line{grid-template-columns:1fr 1fr;border:0;padding:0}
 label.check{display:flex;gap:8px;align-items:center;min-height:44px;font-size:14px;color:var(--ink)}label.check input{width:20px;height:20px;flex:none}
+.raw{overflow-wrap:anywhere}

@@ -17,7 +17,7 @@ from aiohttp import web
 from app.core import Sklad
 from app.db import DB
 
-VERSION = "3.8"
+from app.core import VERSION
 ROOT = Path(__file__).resolve().parent
 log = logging.getLogger("sklad")
 
@@ -98,7 +98,7 @@ async def run():
         webbrowser.open(link)
 
     job = asyncio.create_task(background(bot, sklad, owner_id, data_dir, number("SUMMARY_HOUR", "9"),
-                                     os.getenv("BACKUP_TO_TELEGRAM", "1") != "0"))
+                                     os.getenv("BACKUP_TO_TELEGRAM", "1") != "0", cabinet))
     market = asyncio.create_task(uzum.forever(number("UZUM_SYNC_MINUTES", "30")))
     try:
         if dp:

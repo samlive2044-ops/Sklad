@@ -16,8 +16,8 @@ from aiogram.utils.web_app import safe_parse_webapp_init_data
 
 from . import excel
 from .money import Money
-from .core import (CHANNELS, ROLE_NAMES, STATUS_NAMES, TYPES, Forbidden, Sklad, SkladError, as_int, need, today)
-from .uzum import invoice_list
+from .core import (CHANNELS, TOPICS, ROLE_NAMES, STATUS_NAMES, TYPES, Forbidden, Sklad, SkladError, as_int, need, today)
+from .uzum import invoice_facts, invoice_list
 from .cabinet import NOT_SET, CabinetError
 
 log = logging.getLogger("web")
@@ -266,7 +266,7 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
     async def invoices(request):
         rows = invoice_list(sklad, request["user"])
         known = sklad.db.one("SELECT COUNT(*) n FROM uzum_invoices")["n"]
-        return web.json_response({"invoices": rows, "known": known,
+        return web.json_response({"invoices": rows, "known": known, "facts": invoice_facts(sklad),
                                   "uzum": uzum.status() if uzum else None})
 
     def seller():
@@ -278,6 +278,32 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         ready = bool(cabinet and cabinet.enabled)
         return web.json_response({"enabled": ready, "note": "" if ready else NOT_SET,
                                   "shops": cabinet.shops() if ready else []})
+
+    async def group_info(request):
+        need(request["user"], 3)
+        chat = sklad.db.setting("topics_chat")
+        topics = json.loads(sklad.db.setting("topics") or "{}") if chat else {}
+        return web.json_response({"bot": bot_name, "connected": bool(chat or sklad.db.setting("group_chat")),
+                                  "title": sklad.db.setting("topics_title") if chat else "",
+                                  "topics": [name for kind, name in TOPICS if kind in topics],
+                                  "acts": bool(cabinet and cabinet.enabled)})
+
+    async def group_test(request):
+        need(request["user"], 3)
+        chat = sklad.db.setting("topics_chat")
+        topics = json.loads(sklad.db.setting("topics") or "{}") if chat else {}
+        for kind, name in TOPICS:
+            if kind in topics:
+                sklad.notify(f"✅ Проверка темы {name}", kind)
+        if not topics:
+            sklad.notify("✅ Проверка группы склада")
+        return web.json_response({"ok": True})
+
+    async def group_off(request):
+        need(request["user"], 3)
+        for key in ("topics_chat", "group_chat", "accept_chat"):
+            sklad.db.set_setting(key, "")
+        return web.json_response({"ok": True})
 
     async def cabinet_logins(request):
         return web.json_response({"logins": cabinet.logins(request["user"]) if cabinet else []})
@@ -457,6 +483,8 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
             return simple_page("<h1>Ссылка не действует</h1><p>Нажмите «Скачать» ещё раз.</p>")
         if kind == "act":
             pdf = await seller().act(user, request.query.get("id"))
+            sklad.db.run("UPDATE uzum_invoices SET act_state=1, act_tries=0, act_at=0 WHERE id=? AND act_state<>2",
+                         as_int(request.query.get("id"), "Накладная", 1))  # once: the group gets it too
             return web.Response(body=pdf, headers={"Content-Type": "application/pdf",
                                                    "Content-Disposition": 'attachment; filename="akt-otpravki.pdf"'})
         if kind == "backup":
@@ -502,6 +530,8 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         web.get("/api/uzum/accounts", cabinets), web.post("/api/uzum/accounts", cabinet_add),
         web.post("/api/uzum/accounts/delete", cabinet_remove), web.get("/api/dashboard", dashboard),
         web.get("/api/stock", stock), web.get("/api/invoices", invoices),
+        web.get("/api/group", group_info), web.post("/api/group/test", group_test),
+        web.post("/api/group/off", group_off),
         web.get("/api/cabinet/shops", cabinet_shops), web.get("/api/cabinet/logins", cabinet_logins),
         web.post("/api/cabinet/login", cabinet_login), web.post("/api/cabinet/login/remove", cabinet_login_remove),
         web.post("/api/cabinet/check", cabinet_check),

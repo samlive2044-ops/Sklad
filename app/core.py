@@ -48,6 +48,14 @@ class Forbidden(SkladError):
     pass
 
 
+VERSION = "4.1"  # shown by /start and on the supplies screen: one screenshot says what is deployed
+
+
+# topics of the warehouse group, in the order they are created; the key is the kind of a notification
+TOPICS = (("stock", "📦 Остатки"), ("transit", "🚚 Поставки в пути"), ("invoice", "🧾 Накладные"),
+          ("accept", "📥 Приёмка Uzum"), ("return", "↩️ Возвраты"), ("task", "📋 Задания"))
+
+
 def now() -> int:
     return int(time.time())
 
@@ -225,7 +233,7 @@ class Sklad:
         self.db.run("INSERT INTO events(at,user_id,doc_id,text) VALUES(?,?,?,?)", now(), user_id, doc_id, text)
 
     def notify(self, text: str, kind: str = ""):
-        """kind "accept": Uzum acceptance, goes to its own topic if one is chosen."""
+        """kind: the topic of the group (see TOPICS); "" goes to the common chat."""
         self.db.run("INSERT INTO outbox(at,text,kind) VALUES(?,?,?)", now(), text, kind)
 
     # ---------------------------------------------------------------- warehouses and products
@@ -664,20 +672,20 @@ class Sklad:
             who = user["name"]
             if kind == "supply":
                 head = "🚚 Товар в пути" if status == "transit" else "📝 План поставки"
-                self.notify(f"{head} · {self.title(d)}" + (f"\nОжидаем: {eta}" if eta else "") + f"\n{self._summary(d)}\nДобавил: {who}")
+                self.notify(f"{head} · {self.title(d)}" + (f"\nОжидаем: {eta}" if eta else "") + f"\n{self._summary(d)}\nДобавил: {who}", "transit")
             elif kind == "ship":
-                self.notify(f"📋 Задание: собрать отгрузку №{doc_id} ({CHANNELS[channel]})\nСклад: {d['warehouse']}\n{self._summary(d)}\nСоздал: {who}")
+                self.notify(f"📋 Задание: собрать отгрузку №{doc_id} ({CHANNELS[channel]})\nСклад: {d['warehouse']}\n{self._summary(d)}\nСоздал: {who}", "task")
             elif kind == "transfer":
-                self.notify(f"📋 Задание: перемещение №{doc_id}\n{d['warehouse']} → {d['to_warehouse']}\n{self._summary(d)}")
+                self.notify(f"📋 Задание: перемещение №{doc_id}\n{d['warehouse']} → {d['to_warehouse']}\n{self._summary(d)}", "task")
             elif kind == "return":
-                self.notify(f"↩️ {self.title(d)} принят на склад «{d['warehouse']}»\n{self._summary(d)}\nПринял: {who}")
+                self.notify(f"↩️ {self.title(d)} принят на склад «{d['warehouse']}»\n{self._summary(d)}\nПринял: {who}", "return")
             elif kind == "writeoff":
-                self.notify(f"⚠️ Списание №{doc_id} ждёт подтверждения\nПричина: {comment}\n{self._summary(d)}\nСоздал: {who}")
+                self.notify(f"⚠️ Списание №{doc_id} ждёт подтверждения\nПричина: {comment}\n{self._summary(d)}\nСоздал: {who}", "task")
             elif RANK[user["role"]] >= 3:
                 return self.act(user, doc_id, "approve", {})
             else:
                 diff = [f"• {l['name']}: было {l['done_qty']}, насчитали {l['qty']}" for l in d["lines"] if l["qty"] != l["done_qty"]]
-                self.notify(f"🔎 Пересчёт №{doc_id} ждёт подтверждения (расхождений: {len(diff)})\n" + "\n".join(diff[:12]) + f"\nСчитал: {who}")
+                self.notify(f"🔎 Пересчёт №{doc_id} ждёт подтверждения (расхождений: {len(diff)})\n" + "\n".join(diff[:12]) + f"\nСчитал: {who}", "task")
             return self.doc(doc_id)
 
     ALLOWED = {
@@ -807,7 +815,7 @@ class Sklad:
 
             self.db.run("UPDATE docs SET status=?, updated_at=?, updated_by=? WHERE id=?", status, now(), user["id"], d["id"])
             self.event(user["id"], d["id"], f"{self.title(d)}: {STATUS_NAMES[status].lower()}")
-            self.notify(message)
+            self.notify(message, "stock")
             self._low_alerts(before)
             return self.doc(d["id"])
 
@@ -817,7 +825,7 @@ class Sklad:
             new = self.total_good(pid)
             if p["min_qty"] > 0 and new <= p["min_qty"] < old:
                 head = "❌ Закончился" if new <= 0 else "🔻 Заканчивается"
-                self.notify(f"{head}: {p['name']}\nОсталось {new} шт (минимум {p['min_qty']})")
+                self.notify(f"{head}: {p['name']}\nОсталось {new} шт (минимум {p['min_qty']})", "stock")
 
     # ---------------------------------------------------------------- returns announced by Uzum
     def _returns(self, where: str) -> list[dict]:

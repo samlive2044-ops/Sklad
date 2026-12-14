@@ -13,7 +13,7 @@ from datetime import datetime
 
 import aiohttp
 
-from .core import TZ, Sklad, SkladError, as_int, clean, day, need, now, picture, sku_code, today
+from .core import TZ, VERSION, Sklad, SkladError, as_int, clean, day, need, now, picture, sku_code, today
 
 BASE = "https://api-seller.uzum.uz/api/seller-openapi"
 log = logging.getLogger("uzum")
@@ -330,7 +330,7 @@ def apply_returns(sklad: Sklad, account: str, rows: list[dict]) -> int:
                 if not first:
                     total = sum(i["qty"] for i in r["items"] or [])
                     paid = f"\nПлатное хранение с {r['paid_from']}" if r["paid_from"] else ""
-                    sklad.notify(f"↩️ Uzum: новый возврат №{r['number']} ({r['shop']}), {total} шт{paid}")
+                    sklad.notify(f"↩️ Uzum: новый возврат №{r['number']} ({r['shop']}), {total} шт{paid}", "return")
         db.set_setting(f"returns_from:{account}", db.setting(f"returns_from:{account}") or now())
     return fresh
 
@@ -402,7 +402,8 @@ def parse_invoice(r: dict, shop: dict) -> dict:
         slot = 0  # the booked date was given up
     else:
         slot = seconds(moment)
-    return {"slot": slot, "stock": clean((r.get("stock") or {}).get("title"), 120), "id": r["id"], "shop_id": shop["id"], "shop": clean(shop.get("name"), 80),
+    raw = json.dumps(r.get("timeSlotReservation"), ensure_ascii=False)[:400]  # shown when nothing is found
+    return {"raw": raw, "slot": slot, "stock": clean((r.get("stock") or {}).get("title"), 120), "id": r["id"], "shop_id": shop["id"], "shop": clean(shop.get("name"), 80),
             "number": clean(shown_number(r.get("invoiceNumber") or r["id"]), 40), "status": value,
             "status_text": clean(state.get("text") or value, 80), "created": day(r.get("dateCreated")),
             "accepted_at": day(r.get("dateAccepted")), "total": int(r.get("totalToStock") or 0),
@@ -446,12 +447,14 @@ async def fetch_invoices(session, token: str, known: dict) -> list[dict]:
     out = []
     old_date = day(now() - 60 * 86400)
     stale = day(now() - STALE_DAYS * 86400)
-    closed, problem = 0, None
+    closed, problem, notes = 0, None, []
     for shop in shops or []:
         try:
             data = await shop_invoices(session, token, shop["id"])
-        except Refused as e:
+        except UzumError as e:
             closed, problem = closed + 1, e
+            if not isinstance(e, Refused):
+                notes.append(f"накладные магазина «{clean(shop.get('name'), 80)}»: {e}")
             continue
         for r in data:
             row = parse_invoice(r, shop)
@@ -462,19 +465,25 @@ async def fetch_invoices(session, token: str, known: dict) -> list[dict]:
                                                                    for k in ("status", "total", "accepted", "done"))
             # an old invoice nobody is going to see: its contents are not worth a request
             hidden = not row["done"] and row["created"] and row["created"] < stale and date_passed(row)
+            hidden = hidden or (row["done"] and not before and row["created"] < stale)
             if changed and not row["canceled"] and not hidden:
-                row["items"] = invoice_items(await get(session, token, f"/v1/shop/{shop['id']}/invoice/products",
-                                                       {"invoiceId": row["id"]}))
+                try:
+                    row["items"] = invoice_items(await get(session, token, f"/v1/shop/{shop['id']}/invoice/products",
+                                                           {"invoiceId": row["id"]}))
+                except UzumError as e:  # the invoice and its date are still shown, its goods come next time
+                    log.warning("goods of invoice %s not loaded: %s", row["id"], e)
             out.append(row)
     if shops and closed == len(shops):
         raise problem
-    return out
+    return Stocks(out, notes=notes)
 
 
 def accepting(row: dict) -> bool:
     """The warehouse has started to count the goods."""
-    text = f"{row['status_text']} {row['status']}".lower()
-    return not row["done"] and (row["accepted"] > 0 or any(w in text for w in ("приемк", "приёмк", "accept", "receiv")))
+    text = f"{row['status_text']} {row['status']}".lower().replace("ё", "е")
+    return not row["done"] and (row["accepted"] > 0 or any(w in text for w in ("приемк", "accept", "receiv"))
+                                or ("qabul" in text and "jarayon" in text)
+                                or ("прием" in text and any(w in text for w in ("процесс", "идет", "на при"))))
 
 
 def invoice_state(row: dict) -> str:
@@ -490,6 +499,22 @@ def date_passed(row) -> bool:
     if invoice_state(row) != "waiting":
         return False
     return not row["slot"] or day(row["slot"]) < today()
+
+
+def invoice_facts(sklad: Sklad) -> dict:
+    """Why the list is what it is: how many invoices have a date, and what Uzum sent for the newest ones."""
+    rows = sklad.db.q("SELECT * FROM uzum_invoices ORDER BY created DESC, id DESC")
+    facts = {"version": VERSION, "total": len(rows), "ahead": 0, "passed": 0, "nodate": 0, "other": 0}
+    newest = []
+    for r in rows:
+        if invoice_state(r) != "waiting":
+            facts["other"] += 1
+            continue
+        facts["nodate" if not r["slot"] else "passed" if day(r["slot"]) < today() else "ahead"] += 1
+        if len(newest) < 5:
+            newest.append({"number": r["number"], "account": r["account"], "shop": r["shop"],
+                           "created": r["created"], "status": r["status_text"], "raw": r["raw"] or ""})
+    return facts | {"newest": newest}
 
 
 def invoice_list(sklad: Sklad, user: dict, limit: int = 300) -> list[dict]:
@@ -611,17 +636,19 @@ def apply_invoices(sklad: Sklad, account: str, rows: list[dict]) -> None:
             # finished before the program ever looked: only remembered
             recent = not r["created"] or r["created"] >= day(now() - 3 * 86400)
             announced = old["announced"] if old else ("old" if r["done"] and (first or not recent) else "")
+            act = (old or {}).get("act_state") or 0
             if not old and not first and recent and not r["done"] and not r["canceled"] and not accepting(r):
                 sklad.notify(f"🧾 Новая накладная в Uzum\nНакладная №{r['number']}\nИП: {account}\n"
-                             f"Магазин: {r['shop']}\nВ накладной: {r['total']} шт", "accept")
-                announced = "new"
+                             f"Магазин: {r['shop']}\nВ накладной: {r['total']} шт", "invoice")
+                announced, act = "new", 1  # its act goes to the group
             db.run("INSERT OR REPLACE INTO uzum_invoices(id,account,shop_id,shop,number,status,status_text,created,"
-                   "accepted_at,total,accepted,items,done,canceled,doc_id,announced,slot,stock) "
-                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   "accepted_at,total,accepted,items,done,canceled,doc_id,announced,slot,stock,raw,act_state,act_tries,act_at) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    r["id"], account, r["shop_id"], r["shop"], r["number"], r["status"], r["status_text"], r["created"],
                    r["accepted_at"], r["total"], r["accepted"], items, r["done"], r["canceled"],
                    (old or {}).get("doc_id"), announced, r["slot"] if r.get("slot") is not None else (old or {}).get("slot") or 0,
-                   r.get("stock") or (old or {}).get("stock") or "")
+                   r.get("stock") or (old or {}).get("stock") or "", r.get("raw") or (old or {}).get("raw") or "",
+                   act, (old or {}).get("act_tries") or 0, (old or {}).get("act_at") or 0)
 
         products = {r["sku_id"]: r["product_id"] for r in db.q("SELECT sku_id, product_id FROM uzum_skus")}
         for inv in db.q("SELECT * FROM uzum_invoices WHERE account=? AND doc_id IS NULL AND canceled=0 "
@@ -637,7 +664,7 @@ def apply_invoices(sklad: Sklad, account: str, rows: list[dict]) -> None:
             if inv["canceled"]:
                 if inv["doc_id"]:
                     sklad.notify(f"❌ Uzum: накладная №{inv['number']} отменена ({inv['shop']})\n"
-                                 f"Отгрузка №{inv['doc_id']} снова без накладной", "accept")
+                                 f"Отгрузка №{inv['doc_id']} снова без накладной", "invoice")
                     db.run("UPDATE uzum_invoices SET doc_id=NULL WHERE id=?", inv["id"])
                 mark = "done"
             elif inv["done"]:
@@ -690,7 +717,7 @@ def apply(sklad: Sklad, account: str, rows: list[dict]) -> dict:
         if gone:
             text = "\n".join(f"• {name}" for name in gone[:20])
             more = f"\n…и ещё {len(gone) - 20}" if len(gone) > 20 else ""
-            sklad.notify(f"🟣 Закончилось на складе Uzum (FBO): {len(gone)}\n{text}{more}")
+            sklad.notify(f"🟣 Закончилось на складе Uzum (FBO): {len(gone)}\n{text}{more}", "stock")
     return {"skus": len(rows), "created": created}
 
 
@@ -790,7 +817,7 @@ class UzumSync:
                 db.run("UPDATE uzum_skus SET fbs=? WHERE sku_id=?", amount, sku_id)
                 text = f"Uzum FBS: {row['title']} — было {row['fbs']}, стало {amount}"
                 self.sklad.event(user["id"], None, text)
-                self.sklad.notify(f"🟣 {text}\nИзменил: {user['name']}")
+                self.sklad.notify(f"🟣 {text}\nИзменил: {user['name']}", "stock")
         return amount
 
     async def run(self) -> dict:
@@ -800,6 +827,20 @@ class UzumSync:
             errors = []
             loaded = 0
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+                supplies = {}  # account -> what went wrong with its invoices
+                for name, token in self.accounts:
+                    try:
+                        known = {r["id"]: r for r in self.sklad.db.q("SELECT * FROM uzum_invoices WHERE account=?", name)}
+                        found = await fetch_invoices(session, token, known)
+                        if (name, token) not in self.accounts:  # removed while it was loading
+                            continue
+                        apply_invoices(self.sklad, name, found)
+                        supplies[name] = [f"{name}, {note}" for note in getattr(found, "notes", [])]
+                    except UzumError as e:
+                        supplies[name] = [f"{name}, накладные: {e}"]
+                    except Exception:
+                        log.exception("invoices of %s failed", name)
+                        supplies[name] = [f"{name}: не удалось загрузить накладные"]
                 for name, token in self.accounts:
                     try:
                         rows = await self.fetch(session, token)
@@ -822,14 +863,12 @@ class UzumSync:
                         self.sklad.db.set_setting(f"shops:{name}", json.dumps(shops, ensure_ascii=False))
                     except Exception:
                         log.warning("shop names of %s not loaded", name)
-                    try:  # supply invoices: the plan and the fact of the acceptance
-                        known = {r["id"]: r for r in self.sklad.db.q("SELECT * FROM uzum_invoices WHERE account=?", name)}
-                        apply_invoices(self.sklad, name, await fetch_invoices(session, token, known))
-                    except UzumError as e:
-                        errors.append(f"{name}, накладные: {e}")
-                    except Exception:
-                        log.exception("invoices of %s failed", name)
-                        errors.append(f"{name}: не удалось загрузить накладные")
+                    errors += supplies.get(name, [])
+                    if self.sklad.db.setting(f"invoices_from:{name}"):
+                        try:  # the goods are known now: tie the invoices to our shipments
+                            apply_invoices(self.sklad, name, [])
+                        except Exception:
+                            log.exception("invoices of %s not tied", name)
                     try:  # sales for the reports; stocks stay even if this fails
                         apply_sales(self.sklad, name, await fetch_sales(session, token, sorted({r["shop_id"] for r in rows})))
                     except UzumError as e:

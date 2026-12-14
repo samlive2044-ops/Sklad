@@ -39,6 +39,16 @@ function supplyCard(i, redraw) {
       !i.doc_id && i.state !== "canceled" ? h("button", { class: "btn primary", type: "button", onclick: () => writeOffForm(i) }, "📤 Списать со склада") : null));
 }
 
+// an empty list must explain itself: one screenshot of this block is enough to find the reason
+function supplyFacts(f) {
+  if (!f || !f.total || !atLeast("senior")) return null;
+  return h("div", { class: "card" },
+    h("b", null, "Что прислал Uzum"),
+    h("p", { class: "sub" }, `Версия склада: ${f.version}`),
+    h("p", null, `С датой впереди: ${num(f.ahead)}. Дата прошла: ${num(f.passed)}. Без даты: ${num(f.nodate)}. Принятые и отменённые: ${num(f.other)}.`),
+    ...f.newest.map((x) => h("p", { class: "sub raw" }, `№${x.number} · ${x.account} · ${x.shop} · ${x.created} · ${x.status} · ${x.raw}`)));
+}
+
 async function invoicesPage() {
   const r = await api("/api/invoices");
   const inIp = (i) => !state.acc || (i.account === state.acc && (!state.shop || i.shop === state.shop));
@@ -70,11 +80,12 @@ async function invoicesPage() {
         h("span", null, `${num(soon.reduce((s, i) => s + i.total, 0))} шт`))),
     h("div", { class: "actions" }, tab("date", "По дате"), tab("shops", "По ИП и магазинам"), tab("done", "Принятые")),
     h("button", { class: "btn primary wide", type: "button", onclick: () => newSupply() }, "➕ Создать поставку в Uzum"),
-    r.uzum?.error ? h("div", { class: "error" }, r.uzum.error) : null,
+    uzumLine(), // when it was loaded, what failed, and «Обновить из Uzum»
     ...(list.length ? list : [h("div", { class: "card empty" },
       r.uzum?.busy ? h("p", null, "Накладные сейчас загружаются из Uzum. Первый раз это несколько минут, потом обновите страницу.") : null,
-      h("p", null, r.known ? "Поставок с датой впереди пока нет." : "Накладных из Uzum ещё нет."),
-      r.known ? h("p", { class: "sub" }, `Всего накладных из Uzum: ${num(r.known)}. Без даты и с прошедшей датой не показываются.`) : null)]),
+      h("p", null, !r.known ? "Накладных из Uzum ещё нет." : state.inv === "done" ? "Принятых накладных пока нет." : "Поставок с датой впереди пока нет."),
+      r.known && state.inv !== "done" ? h("p", { class: "sub" }, `Всего накладных из Uzum: ${num(r.known)}. Без даты и с прошедшей датой не показываются.`) : null)]),
+    list.length || state.inv === "done" ? null : supplyFacts(r.facts),
   ];
 }
 
@@ -246,4 +257,31 @@ async function cabinetLoginForm() {
       await api("/api/cabinet/login", { login: login.value, password: password.value });
       password.value = ""; toast("Вход работает, кабинет сохранён"); cabinetLoginForm();
     }));
+}
+
+// ---------------------------------------------------------------- the group with topics
+async function groupForm() {
+  let g;
+  try { g = await request("/api/group"); } catch (e) { return toast(e.message); }
+  const act = (path, done) => async () => {
+    try { await api(path, {}); toast(done); groupForm(); } catch (e) { toast(e.message); }
+  };
+  openDialog("Группа уведомлений",
+    h("p", null, g.connected ? "Группа подключена." : "Группа не подключена."),
+    g.title ? h("p", null, h("b", null, g.title)) : null,
+    g.topics.length ? h("ul", null, g.topics.map((name) => h("li", null, name))) : null,
+    h("h2", null, "Как подключить"),
+    h("ol", null, [
+      "Создайте группу в Telegram и включите в ней «Темы».",
+      "Добавьте бота склада в группу и сделайте администратором с правом «Управление темами».",
+      "Напишите в группе /group. Бот сам создаст темы.",
+    ].map((text) => h("li", null, text))),
+    g.bot ? h("p", { class: "sub" }, `Бот: @${g.bot}`) : null,
+    h("p", { class: "sub" }, g.acts ? "Акт новой накладной будет приходить в тему «Накладные» сам."
+      : "Чтобы акт накладной приходил сам, добавьте «Вход в кабинет»."),
+    g.connected ? h("div", { class: "actions" },
+      h("button", { class: "btn", type: "button", onclick: act("/api/group/test", "Проверка отправлена в группу") }, "Отправить проверку"),
+      h("button", { class: "btn danger", type: "button", onclick: () => {
+        if (confirm("Отключить группу?")) act("/api/group/off", "Группа отключена")();
+      } }, "Отключить")) : null);
 }

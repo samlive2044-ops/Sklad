@@ -67,7 +67,8 @@ CREATE INDEX IF NOT EXISTS lines_doc ON doc_lines(doc_id);
 
 
 COLUMNS = {  # added after version 1: CREATE TABLE above does not change a table that already exists
-    "uzum_invoices": ["slot INTEGER DEFAULT 0", "stock TEXT DEFAULT ''"],
+    "uzum_invoices": ["slot INTEGER DEFAULT 0", "stock TEXT DEFAULT ''", "raw TEXT DEFAULT ''",
+                      "act_state INTEGER DEFAULT 0", "act_tries INTEGER DEFAULT 0", "act_at INTEGER DEFAULT 0"],
     "products": ["price INTEGER DEFAULT 0", "photo TEXT DEFAULT ''"],
     "docs": ["partner_id INTEGER"],
     "doc_lines": ["price INTEGER DEFAULT 0", "cost INTEGER DEFAULT 0"],

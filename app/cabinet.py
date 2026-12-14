@@ -528,9 +528,10 @@ class SellerCabinet:
                        invoice_id or -int(time.time() * 1000), shop["account"], shop_id, shop["shop"], number,
                        "CREATED", "Создана из склада", today(), "", total, 0,
                        json.dumps(stored, ensure_ascii=False), 0, 0, doc_id, "new", time_from // 1000, stock["title"])
+                self.sklad.db.run("UPDATE uzum_invoices SET act_state=1 WHERE shop_id=? AND number=?", shop_id, number)
                 self.sklad.event(user["id"], doc_id, f"Создана накладная Uzum №{number or '?'} ({shop['shop']}), {total} шт")
                 self.sklad.notify(f"🧾 Новая накладная в Uzum\nНакладная №{number or '?'}\nИП: {shop['account']}\n"
-                                  f"Магазин: {shop['shop']}\nВ накладной: {total} шт\nСоздал: {user['name']}", "accept")
+                                  f"Магазин: {shop['shop']}\nВ накладной: {total} шт\nСоздал: {user['name']}", "invoice")
         except Exception:
             log.exception("supply %s was created in Uzum but not remembered", number)
             warning = warning or "Накладная создана в Uzum. В списке она появится после «Обновить из Uzum»"

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import datetime
 
+import aiohttp
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramMigrateToChat, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -14,11 +16,12 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButto
                            KeyboardButton, LinkPreviewOptions, MenuButtonWebApp, Message, ReplyKeyboardMarkup, WebAppInfo)
 
 from . import excel
-from .core import STATUS_NAMES, TZ, Sklad, SkladError, today
+from .core import STATUS_NAMES, TOPICS, TZ, Sklad, SkladError, today
 from .i18n import tr
 from .uzum import date_passed, invoice_state
 
 log = logging.getLogger("bot")
+ACT_TRIES = 12
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 HELP = "Пользуйтесь кнопками внизу. Чтобы найти товар, просто напишите часть названия."
 # the buttons under the message field; the text of a pressed button comes back as a message
@@ -368,6 +371,7 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
         if message.chat.type == "private":
             await reply(message, "Добавьте меня в группу склада и напишите там /sklad.")
             return
+        sklad.db.set_setting("topics_chat", "")
         sklad.db.set_setting("group_chat", message.chat.id)
         sklad.db.set_setting("group_thread", message.message_thread_id if message.is_topic_message else "")
         await reply(message, "Готово. Уведомления склада будут приходить сюда.")
@@ -377,7 +381,56 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
         user = member(message)
         if user and user["role"] == "owner":
             sklad.db.set_setting("group_chat", "")
+            sklad.db.set_setting("topics_chat", "")
             await reply(message, "Группа отключена. Уведомления будут приходить вам в личные сообщения.")
+
+    @router.message(Command("group"))
+    async def bind_topics(message: Message):
+        if message.sender_chat and message.sender_chat.id == message.chat.id:
+            await reply(message, "Вы пишете как анонимный администратор. Выключите «Анонимность» в своих правах "
+                                 "и напишите /group ещё раз.")
+            return
+        user = member(message)
+        if not user or user["role"] != "owner":
+            return
+        if message.chat.type == "private":
+            await reply(message, "Добавьте меня в группу с темами, сделайте администратором и напишите там /group.")
+            return
+        if not message.chat.is_forum:
+            await reply(message, "В этой группе не включены «Темы». Включите их в настройках группы "
+                                 "и напишите /group ещё раз.")
+            return
+        lang = user.get("lang") or "ru"
+        same = sklad.db.setting("topics_chat") == str(message.chat.id)
+        topics = json.loads(sklad.db.setting("topics") or "{}") if same else {}
+        failed = False
+        for kind, name in TOPICS:
+            if kind in topics:
+                continue
+            try:
+                made = await bot.create_forum_topic(message.chat.id, tr(name, lang))
+            except TelegramAPIError as e:
+                log.warning("topic not created: %s", e)
+                failed = True
+                break
+            topics[kind] = made.message_thread_id
+        if topics:  # kept even if not all were made, so that a second try does not repeat them
+            sklad.db.set_setting("topics", json.dumps(topics))
+            sklad.db.set_setting("topics_chat", message.chat.id)
+            sklad.db.set_setting("topics_title", message.chat.title or "")
+            sklad.db.run("UPDATE uzum_invoices SET act_state=0 WHERE act_state=1")  # no flood of old acts
+        if failed:
+            await reply(message, "Не смог создать темы. Сделайте меня администратором с правом «Управление темами» "
+                                 "и напишите /group ещё раз.")
+            return
+        await reply(message, "Готово. Уведомления склада будут приходить по темам этой группы.")
+
+    @router.message(Command("group_off"))
+    async def unbind_topics(message: Message):
+        user = member(message)
+        if user and user["role"] == "owner":
+            sklad.db.set_setting("topics_chat", "")
+            await reply(message, "Группа с темами отключена.")
 
     @router.message(Command("priemka"))
     async def bind_acceptance(message: Message):
@@ -499,13 +552,19 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
     return bot, dp
 
 
+def destination(sklad: Sklad, kind: str) -> tuple:
+    """(setting prefix, chat, topic) for a notification of this kind."""
+    chat = sklad.db.setting("topics_chat")
+    if chat:
+        return "topics", chat, json.loads(sklad.db.setting("topics") or "{}").get(kind)
+    where = "accept" if kind in ("accept", "invoice") and sklad.db.setting("accept_chat") else "group"
+    return where, sklad.db.setting(f"{where}_chat"), sklad.db.setting(f"{where}_thread")
+
+
 async def send_outbox(bot: Bot, sklad: Sklad, owner_id: int | None) -> None:
     """Deliver queued notifications one by one; a message is marked sent only after Telegram accepted it."""
     for item in sklad.db.q("SELECT * FROM outbox WHERE sent=0 ORDER BY id LIMIT 10"):
-        own = item["kind"] == "accept" and sklad.db.setting("accept_chat")
-        where = "accept" if own else "group"
-        chat = sklad.db.setting(f"{where}_chat")
-        thread = sklad.db.setting(f"{where}_thread")
+        where, chat, thread = destination(sklad, item["kind"])
         target = int(chat) if chat else owner_id
         if not target:
             return
@@ -521,6 +580,11 @@ async def send_outbox(bot: Bot, sklad: Sklad, owner_id: int | None) -> None:
             sklad.db.set_setting(f"{where}_chat", e.migrate_to_chat_id)
             return
         except TelegramAPIError as e:
+            if where == "topics" and "thread not found" in str(e).lower():  # somebody deleted the topic
+                topics = json.loads(sklad.db.setting("topics") or "{}")
+                topics.pop(item["kind"], None)
+                sklad.db.set_setting("topics", json.dumps(topics))
+                return
             log.warning("notification %s not sent: %s", item["id"], e)
             if sklad.db.one("SELECT at FROM outbox WHERE id=?", item["id"])["at"] < datetime.now().timestamp() - 86400:
                 sklad.db.run("UPDATE outbox SET sent=2 WHERE id=?", item["id"])  # give up after a day
@@ -529,8 +593,39 @@ async def send_outbox(bot: Bot, sklad: Sklad, owner_id: int | None) -> None:
         await asyncio.sleep(3)  # Telegram allows about 20 messages a minute in a group
 
 
+async def send_acts(bot: Bot, sklad: Sklad, cabinet) -> None:
+    """The act of a new invoice goes to the group by itself: Uzum's own file, one at a time."""
+    _, chat, thread = destination(sklad, "invoice")
+    owner = sklad.db.one("SELECT * FROM users WHERE role='owner' ORDER BY id")
+    if not chat or not owner or not cabinet or not cabinet.enabled:
+        return
+    row = sklad.db.one("SELECT * FROM uzum_invoices WHERE act_state=1 AND canceled=0 AND id>0 AND act_at<=? "
+                       "ORDER BY act_at, id LIMIT 1", int(datetime.now().timestamp()))
+    if not row:
+        return
+    number = row["number"] or row["id"]
+    try:
+        pdf = await cabinet.act(owner, row["id"])
+        caption = (f"🧾 Накладная №{number}\nИП: {row['account']}\nМагазин: {row['shop']}\n"
+                   f"В накладной: {row['total']} шт")
+        if row["slot"]:
+            caption += "\nДата поставки: " + datetime.fromtimestamp(row["slot"], TZ).strftime("%d.%m.%Y %H:%M")
+        await bot.send_document(int(chat), BufferedInputFile(pdf, f"akt-{number}.pdf"),
+                                caption=tr(caption, owner.get("lang") or "ru"),
+                                message_thread_id=int(thread) if thread else None)
+    except (SkladError, TelegramAPIError, ConnectionError, asyncio.TimeoutError, aiohttp.ClientError) as e:
+        tries = row["act_tries"] + 1
+        log.warning("act of invoice %s not sent (try %s): %s", number, tries, e)
+        sklad.db.run("UPDATE uzum_invoices SET act_state=?, act_tries=?, act_at=? WHERE id=?",
+                     3 if tries >= ACT_TRIES else 1, tries, int(datetime.now().timestamp()) + 600 * tries, row["id"])
+        if tries >= ACT_TRIES:
+            sklad.notify(f"⚠️ Акт накладной №{number} не получен. Скачайте его в разделе «Накладные».\n{e}", "invoice")
+    else:
+        sklad.db.run("UPDATE uzum_invoices SET act_state=2 WHERE id=?", row["id"])
+
+
 async def background(bot: Bot | None, sklad: Sklad, owner_id: int | None, data_dir, summary_hour: int,
-                     send_backup: bool = True) -> None:
+                     send_backup: bool = True, cabinet=None) -> None:
     while True:
         try:
             now = datetime.now(TZ)
@@ -544,6 +639,7 @@ async def background(bot: Bot | None, sklad: Sklad, owner_id: int | None, data_d
                     sklad.notify(sklad.summary_text())
                     sklad.db.set_setting("summary_day", day)
                 await send_outbox(bot, sklad, owner_id)
+                await send_acts(bot, sklad, cabinet)
                 sent = int(sklad.db.setting("backup_sent", "0"))
                 if send_backup and owner_id and now.timestamp() - sent > 7 * 86400 and now.hour >= summary_hour:
                     copy = sklad.db.export(data_dir / "backups")
