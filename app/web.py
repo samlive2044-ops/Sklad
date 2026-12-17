@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import logging
@@ -34,6 +35,9 @@ CSP = ("default-src 'self'; script-src 'self' https://telegram.org https://unpkg
 def qr_rows(code: str) -> list[str]:
     matrix = segno.make(code, error="l", micro=False, boost_error=False).matrix
     return ["".join("1" if dot else "0" for dot in row) for row in matrix]
+
+
+PICTURE_WAIT = 12
 
 
 def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name: str = "", uzum=None, data_dir=None,
@@ -415,27 +419,54 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         kind = {"jpg": "jpeg"}.get(name[-3:], name.rsplit(".", 1)[1])
         return web.Response(body=(photos / name).read_bytes(), content_type=f"image/{kind}")
 
-    async def pictures(rows) -> dict:
-        """Thumbnails for the cost table: our own photos and the pictures of the Uzum cards, nothing else."""
-        gate, found = asyncio.Semaphore(8), {}
+    thumbs = Path(data_dir or ".") / "thumbs"  # small copies of Uzum pictures, fetched once
+    fetching: set = set()
 
-        async def one(session, pid, url):
-            content = None
-            if url.startswith("/photo/") and (photos / url[7:]).is_file():
-                content = (photos / url[7:]).read_bytes()
-            elif url.startswith("https://images.uzum.uz/"):
-                try:
-                    async with gate, session.get(url, allow_redirects=False) as answer:
-                        if answer.status == 200 and (answer.content_length or 0) < 3 * 1024 * 1024:
-                            content = await answer.read()
-                except (aiohttp.ClientError, asyncio.TimeoutError):
-                    pass  # the table keeps the link instead
-            small = excel.thumbnail(content) if content else None
+    def thumb_file(url: str) -> Path:
+        return thumbs / (hashlib.sha1(url.encode()).hexdigest() + ".jpg")
+
+    async def fetch_pictures(urls: list):
+        gate = asyncio.Semaphore(12)
+
+        async def one(session, url):
+            try:
+                async with gate, session.get(url, allow_redirects=False) as answer:
+                    if answer.status != 200 or (answer.content_length or 0) >= 3 * 1024 * 1024:
+                        return
+                    content = await answer.read()
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                return  # the table keeps the link instead
+            small = excel.thumbnail(content)
             if small:
-                found[pid] = small
+                thumbs.mkdir(parents=True, exist_ok=True)
+                thumb_file(url).write_bytes(small)
 
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-            await asyncio.gather(*(one(session, r["id"], r["image"] or "") for r in rows[:1500]))
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+            await asyncio.gather(*(one(session, url) for url in urls))
+
+    async def pictures(rows) -> dict:
+        """Thumbnails for the cost table. The file is never held back: what is not fetched in PICTURE_WAIT
+        seconds goes on loading behind and is in the next download."""
+        found, missing = {}, []
+        for r in rows[:1500]:
+            url = r["image"] or ""
+            if url.startswith("/photo/") and (photos / url[7:]).is_file():
+                small = excel.thumbnail((photos / url[7:]).read_bytes())
+                if small:
+                    found[r["id"]] = small
+            elif url.startswith("https://images.uzum.uz/") and not thumb_file(url).is_file():
+                missing.append(url)
+        running = {task for task in fetching if not task.done()}
+        if missing and not running:
+            fetching.clear()
+            running = {asyncio.ensure_future(fetch_pictures(list(dict.fromkeys(missing))))}
+            fetching.update(running)
+        if running:
+            await asyncio.wait(running, timeout=PICTURE_WAIT)
+        for r in rows[:1500]:
+            url = r["image"] or ""
+            if url.startswith("https://images.uzum.uz/") and thumb_file(url).is_file():
+                found[r["id"]] = thumb_file(url).read_bytes()
         return found
 
     async def docs(request):
@@ -455,7 +486,8 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
 
     async def cost_save(request):
         data = await body(request)
-        total = sklad.set_cost(request["user"], list(data.get("ids") or [])[:5000], data.get("cny"), data.get("usd"), data.get("cost"))
+        total = sklad.set_cost(request["user"], list(data.get("ids") or [])[:5000], data.get("cny"), data.get("usd"), data.get("cost"),
+                               bool(data.get("keep")))
         return web.json_response({"cost": total})
 
     async def box_list(request):

@@ -222,7 +222,7 @@ const costView = { q: "", shop: "", empty: false, shown: 60 };
 
 async function costPage() {
   const rate = await api("/api/rates");
-  const list = h("div"), totals = h("div", { class: "kpis" });
+  const list = h("div"), totals = h("div", { class: "kpis" }), byShop = h("div");
   let found = [];
   const shops = [...new Set(state.rows.flatMap((r) => r.shops || []))].sort();
   if (costView.shop && !shops.includes(costView.shop)) costView.shop = "";
@@ -233,6 +233,19 @@ async function costPage() {
     totals.replaceChildren(tile("Мой склад, шт", sum((r) => r.good)), tile("Мой склад, сум", mine),
       tile("Uzum FBO, шт", sum((r) => r.fbo || 0)), tile("Uzum FBO, сум", uzum), tile("Всего, сум", mine + uzum),
       tile("SKU без себестоимости", state.rows.filter((r) => !r.cost).length));
+    const sums = new Map();
+    const at = (name) => sums.get(name) || sums.set(name, { name, mine: 0, mineSum: 0, fbo: 0, fboSum: 0 }).get(name);
+    for (const r of state.rows) {
+      const names = r.shops || [];
+      const own = at(names.length === 1 ? names[0] : names.length ? "Несколько магазинов" : "Без магазина");
+      own.mine += r.good; own.mineSum += r.good * r.cost;
+      for (const u of r.uz || []) { const s = at(u[1]); s.fbo += u[2] || 0; s.fboSum += (u[2] || 0) * r.cost; }
+    }
+    const rows = [...sums.values()].filter((s) => s.mine || s.fbo)
+      .sort((a, b) => b.mineSum + b.fboSum - a.mineSum - a.fboSum);
+    byShop.replaceChildren(h("details", { class: "card" }, h("summary", null, h("b", null, "Итоги по магазинам")),
+      table(["Магазин", "Мой склад, шт", "Мой склад, сум", "Uzum FBO, шт", "Uzum FBO, сум", "Всего, сум"],
+        rows.map((s) => [s.name, num(s.mine), num(s.mineSum), num(s.fbo), num(s.fboSum), num(s.mineSum + s.fboSum)]), "Пока пусто.")));
   };
   const priceRow = (r) => {
     const input = (value, label) => h("input", { type: "number", min: "0", step: "any", inputmode: "decimal", value: value || "",
@@ -271,12 +284,23 @@ async function costPage() {
   };
   const many = [["Цена в Китае, ¥", "cny"], ["Карго за 1 шт, $", "usd"], ["1 шт, сум", "cost"]].map(([label, key]) =>
     [key, label, h("input", { type: "number", min: "0", step: "any", inputmode: "decimal", placeholder: "0" })]);
+  const batchCargo = h("input", { type: "number", min: "0", step: "any", inputmode: "decimal", placeholder: "0" });
+  const batchQty = h("input", { type: "number", min: "1", step: "1", inputmode: "numeric", placeholder: "0" });
+  const batchNote = h("p", { class: "sub" });
+  const perPiece = () => {
+    const cargo = Number(batchCargo.value), pieces = Number(batchQty.value);
+    if (!(cargo > 0 && pieces > 0)) { batchNote.textContent = ""; return; }
+    const one = Math.round((cargo / pieces) * 10000) / 10000;
+    many[1][2].value = one;
+    batchNote.textContent = tr(`Карго за 1 шт: $${one}`) + (rate.usd ? " = " + tr(`${num(Math.round(one * rate.usd))} сум`) : "");
+  };
+  batchCargo.addEventListener("input", perPiece); batchQty.addEventListener("input", perPiece);
   const manyButton = h("button", { class: "btn primary", type: "button", onclick: async () => {
     const typed = Object.fromEntries(many.map(([key, , el]) => [key, el.value]));
     if (!Object.values(typed).some(Number)) return toast("Впишите цену");
     if (!confirm(`Поставить эту цену всем найденным: ${found.length} SKU?`)) return;
     try {
-      await api("/api/cost", { ids: found.map((r) => r.id), ...typed });
+      await api("/api/cost", { ids: found.map((r) => r.id), keep: true, ...typed });
       await refresh(); toast("Сохранено");
     } catch (e) { toast(e.message); }
   } });
@@ -301,7 +325,7 @@ async function costPage() {
   const usdRate = h("input", { type: "number", min: "0", step: "any", inputmode: "decimal", value: rate.usd || "" });
   count(); draw();
   return [h("div", { class: "head" }, h("h1", null, "Себестоимость"), h("div", { class: "actions" },
-      h("button", { class: "btn", type: "button", onclick: () => download("cost") }, "⬇ Скачать таблицу Excel"),
+      h("button", { class: "btn", type: "button", onclick: () => { toast("Готовлю таблицу, подождите до 30 секунд"); download("cost"); } }, "⬇ Скачать таблицу Excel"),
       h("button", { class: "btn", type: "button", onclick: () => importForm(true) }, "⬆ Загрузить таблицу"))),
     h("div", { class: "card" }, h("b", null, "Курс в сумах"), h("div", { class: "row dates" }, field("1 юань ¥", cnyRate), field("1 доллар $", usdRate)),
       h("p", { class: "sub" }, "Себестоимость 1 штуки = цена в Китае (юани по курсу) плюс карго за штуку (доллары по курсу). Изменили курс и сохранили: все себестоимости пересчитаются."),
@@ -310,9 +334,12 @@ async function costPage() {
         toast("Курс сохранён"); await refresh();
       })),
     totals,
+    byShop,
     h("div", { class: "filters" }, search, shop, h("label", { class: "check" }, empty, " Только без себестоимости")),
     h("div", { class: "card" }, h("b", null, "Одна цена сразу многим"),
-      h("p", { class: "sub" }, "Выберите магазин или найдите по SKU и названию, впишите цену и нажмите кнопку."),
+      h("p", { class: "sub" }, "Выберите магазин или найдите по SKU и названию, впишите цену и нажмите кнопку. Пустое поле в ¥ или $ не меняется."),
+      h("b", null, "Партия: посчитать карго за штуку"),
+      h("div", { class: "row dates" }, field("Карго за всю партию, $", batchCargo), field("Штук в партии", batchQty)), batchNote,
       h("div", { class: "row dates" }, many.map(([, label, el]) => field(label, el))), manyButton),
     list];
 }

@@ -932,5 +932,14 @@
  "Накладная отменится в кабинете Uzum. Вернуть её будет нельзя.": "Nakladnoy Uzum kabinetida bekor qilinadi. Uni qaytarib bo‘lmaydi.",
  "Вернуть товар на склад": "Tovarni omborga qaytarish",
  "Да, отменить накладную": "Ha, nakladnoyni bekor qilish",
- "Накладная отменена": "Nakladnoy bekor qilindi"
+ "Накладная отменена": "Nakladnoy bekor qilindi",
+ "Итоги по магазинам": "Do‘konlar bo‘yicha jami",
+ "Несколько магазинов": "Bir nechta do‘kon",
+ "Без магазина": "Do‘konsiz",
+ "Партия: посчитать карго за штуку": "Partiya: 1 dona kargoni hisoblash",
+ "Карго за всю партию, $": "Butun partiya kargosi, $",
+ "Штук в партии": "Partiyadagi dona",
+ "Карго за 1 шт: ${}": "1 dona kargo: ${}",
+ "Готовлю таблицу, подождите до 30 секунд": "Jadval tayyorlanmoqda, 30 soniyagacha kuting",
+ "Выберите магазин или найдите по SKU и названию, впишите цену и нажмите кнопку. Пустое поле в ¥ или $ не меняется.": "Do‘konni tanlang yoki SKU va nom bo‘yicha toping, narxni yozib tugmani bosing. ¥ yoki $ dagi bo‘sh maydon o‘zgarmaydi."
 }

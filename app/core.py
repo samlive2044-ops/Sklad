@@ -49,7 +49,7 @@ class Forbidden(SkladError):
     pass
 
 
-VERSION = "4.9"  # shown by /start and on the supplies screen: one screenshot says what is deployed
+VERSION = "5.0"  # shown by /start and on the supplies screen: one screenshot says what is deployed
 
 
 # topics of the warehouse group, in the order they are created; the key is the kind of a notification
@@ -326,8 +326,9 @@ class Sklad(Boxes):
                         cny, usd, cny, usd)
         return self.rates()
 
-    def set_cost(self, user: dict, ids: list, cny=0, usd=0, cost=0) -> int:
-        """Yuan and dollars are added together (the goods and their delivery); without them the sum is typed."""
+    def set_cost(self, user: dict, ids: list, cny=0, usd=0, cost=0, keep=False) -> int:
+        """Yuan and dollars are added together (the goods and their delivery); without them the sum is typed.
+        keep: for many products at once, an empty currency field leaves what each product already has."""
         need(user, 3)
         cny, usd = money_value(cny, "Цена в юанях"), money_value(usd, "Цена в долларах")
         rate = self.rates()
@@ -335,11 +336,19 @@ class Sklad(Boxes):
             raise SkladError("Сначала впишите курс юаня")
         if usd and not rate["usd"]:
             raise SkladError("Сначала впишите курс доллара")
-        total = round(cny * rate["cny"] + usd * rate["usd"]) if cny or usd else round(money_value(cost, "Себестоимость"))
+        typed = money_value(cost, "Себестоимость")
+        total = 0
         with self.db.tx():
             for pid in ids:
+                p = self.product(pid)
+                one_cny, one_usd = cny, usd
+                if keep and (cny or usd):
+                    one_cny, one_usd = cny or p["cost_cny"], usd or p["cost_usd"]
+                    if (one_cny and not rate["cny"]) or (one_usd and not rate["usd"]):
+                        raise SkladError("Сначала впишите курс")
+                total = round(one_cny * rate["cny"] + one_usd * rate["usd"]) if one_cny or one_usd else round(typed)
                 self.db.run("UPDATE products SET cost=?, cost_cny=?, cost_usd=? WHERE id=?",
-                            total, cny, usd, self.product(pid)["id"])
+                            total, one_cny, one_usd, p["id"])
         return total
 
     def set_photo(self, user: dict, pid: int, name: str) -> str:
