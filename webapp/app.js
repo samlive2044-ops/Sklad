@@ -7,7 +7,7 @@ if (initData) { tg.ready(); tg.expand(); }
 const $ = (s) => document.querySelector(s);
 const state = { me: null, page: "stock", rows: [], docs: [], returns: { waiting: [], done: [], skipped: [], utilized: [] },
   rtab: "new", ip: "", rshop: "", since: "", dash: {}, warehouse: "", q: "", status: "all", category: "", sort: "name", dir: 1,
-  shop: "", acc: "", inv: "date", view: localStorage.getItem("sklad-view") || "cards", limit: 60 };
+  shop: "", acc: "", inv: "date", invQ: "", view: localStorage.getItem("sklad-view") || "cards", limit: 60 };
 
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -166,7 +166,7 @@ function thumb(src, name, cls = "") {
 }
 // Names that exist in two languages
 const pick = (ru, uzbek) => LANG === "uz" ? uzbek || ru || "" : ru || uzbek || "";
-const matches = (r, q) => [r.name, r.sku, r.article, r.barcode, r.cell, r.places, r.card, r.card_uz, r.variant, r.variant_uz]
+const matches = (r, q) => [r.name, r.sku, r.article, r.barcode, r.card, r.card_uz, r.variant, r.variant_uz, ...(r.shops || [])]
   .some((v) => String(v || "").toLowerCase().includes(q));
 async function switchLang() {
   const next = LANG === "uz" ? "ru" : "uz";
@@ -200,8 +200,8 @@ function ipPicker(redraw) {
   const owner = atLeast("owner");
   if (!owner) state.acc = "";
   if (state.acc && !accounts.includes(state.acc)) { state.acc = ""; state.shop = ""; }
-  const shops = [...new Set(state.rows.flatMap((r) => (r.uz || []).filter((u) => !owner || u[0] === state.acc).map((u) => u[1])))].sort();
-  if (!owner && state.shop && !shops.includes(state.shop)) state.shop = "";
+  const shops = [...new Set(state.rows.flatMap((r) => (r.uz || []).filter((u) => !state.acc || u[0] === state.acc).map((u) => u[1])))].sort();
+  if (state.shop && !shops.includes(state.shop)) state.shop = "";
   const list = (label, options, value, set) => {
     const el = select(options, value, (e) => { set(e.target.value); state.limit = 60; redraw(); });
     el.setAttribute("aria-label", label);
@@ -209,7 +209,7 @@ function ipPicker(redraw) {
   };
   return h("div", { class: "picker" },
     owner ? list("ИП", [["", "Все ИП"], ...accounts.map((a) => [a, a])], state.acc, (v) => { state.acc = v; state.shop = ""; }) : null,
-    !owner || state.acc ? list("Магазин", [["", "Все магазины"], ...shops.map((x) => [x, x])], state.shop, (v) => { state.shop = v; }) : null);
+    list("Магазин", [["", "Все магазины"], ...shops.map((x) => [x, x])], state.shop, (v) => { state.shop = v; }));
 }
 const picked = () => Boolean(state.acc || state.shop); // an IP, or for the staff just a shop
 const mine = (u) => (!state.acc || u[0] === state.acc) && (!state.shop || u[1] === state.shop);
@@ -394,8 +394,8 @@ function stockPage() {
       render().then(() => $("#list")?.scrollIntoView({ behavior: "smooth" }));
     } },
     h("span", null, label), h("strong", null, num(value)));
-  const search = h("input", { type: "search", placeholder: "Название, артикул, штрихкод, ячейка", value: state.q,
-    "aria-label": "Поиск товара", oninput: (e) => { state.q = e.target.value.trim(); state.limit = 60; drawTable(); } });
+  const search = h("input", { type: "search", placeholder: "Поиск по товару или магазину", value: state.q,
+    "aria-label": "Поиск по товару или магазину", oninput: (e) => { state.q = e.target.value.trim(); state.limit = 60; drawTable(); } });
   const sorting = select([["name", "По названию"], ["fbo", "Больше на Uzum"], ["sold", "Лучше продаются"], ["good", "Больше на моём складе"]],
     ["name", "fbo", "sold", "good"].includes(state.sort) ? state.sort : "name",
     (e) => { state.sort = e.target.value; state.dir = state.sort === "name" ? 1 : -1; drawTable(); });
@@ -414,6 +414,7 @@ function stockPage() {
       h("button", { class: "btn primary", type: "button", onclick: () => newDoc("ship") }, "📤 Отгрузка"),
       h("button", { class: "btn primary", type: "button", onclick: () => newSupply() }, "➕ Поставка в Uzum"),
       h("button", { class: "btn", type: "button", onclick: () => go("labels") }, "🏷 Этикетки"),
+      atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => go("cost") }, "💰 Себестоимость") : null,
       h("button", { class: "btn", type: "button", onclick: () => newDoc() }, "Другие операции")),
     ipPicker(render),
     h("div", { class: "kpis" },
@@ -421,7 +422,8 @@ function stockPage() {
       kpi("Заканчиваются", d.low, "low", true), kpi("Открытые задания", d.tasks, "tasks"),
       state.uzum?.enabled ? kpi("На Uzum FBO", d.fbo, "fbo") : null,
       state.uzum?.enabled ? kpi("FBS больше склада", d.oversold, "oversold", true) : null,
-      d.value !== undefined ? kpi("Товара на сумму", d.value, "have") : null),
+      d.value !== undefined ? kpi("Товара на сумму", d.value, "have") : null,
+      d.value !== undefined && state.uzum?.enabled ? kpi("На Uzum на сумму", scoped().reduce((s, r) => s + (r.fbo || 0) * (r.cost || 0), 0), "fbo") : null),
     uzumLine(),
     state.rows.length && !d.good ? h("div", { class: "card" }, h("b", null, "Ваш склад пока пустой"),
       h("p", { class: "sub" }, "Поэтому «Мой склад» везде 0. То, что лежит на складе Uzum, показано отдельно. Чтобы внести товар, который лежит у вас: «Другие операции» → «Пересчёт: внести, что лежит сейчас».")) : null,
@@ -799,7 +801,7 @@ async function morePage() {
   blocks.push(h("div", { class: "card" }, h("b", null, "Excel"), h("div", { class: "actions" },
     h("button", { class: "btn", type: "button", onclick: () => download("stock") }, "Скачать остатки"),
     atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => download("template") }, "Шаблон для загрузки") : null,
-    atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: importForm }, "Загрузить из Excel") : null)));
+    atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => importForm() }, "Загрузить из Excel") : null)));
   if (atLeast("owner")) {
     const { staff } = await api("/api/staff");
     blocks.push(h("div", { class: "card" }, h("b", null, "Сотрудники"),
@@ -848,11 +850,12 @@ function warehouseForm(w) {
   }));
 }
 
-function importForm() {
+function importForm(costs) {
   const wh = select(state.me.warehouses.map((w) => [String(w.id), w.name]), String(state.me.warehouses[0].id));
   const file = h("input", { type: "file", accept: ".xlsx" });
-  openDialog("Загрузить товары из Excel",
-    h("p", { class: "sub" }, "Используйте шаблон. Колонка «Количество» запишется как пересчёт выбранного склада."),
+  openDialog(costs === true ? "Загрузить себестоимость" : "Загрузить товары из Excel",
+    h("p", { class: "sub" }, costs === true ? "Тот же файл, что скачали: заполните жёлтые колонки. Курс берётся с сайта. Остатки не меняются."
+      : "Используйте шаблон. Колонка «Количество» запишется как пересчёт выбранного склада."),
     field("Склад", wh), field("Файл", file), submit("Загрузить", async () => {
       if (!file.files[0]) throw new Error("Выберите файл");
       const form = new FormData();
@@ -865,7 +868,7 @@ function importForm() {
 // ---------------------------------------------------------------- pages
 const PAGES = [["stock", "Остатки"], ["tasks", "Задания"], ["invoices", "Накладные"], ["boxes", "Коробки"], ["returns", "Возвраты"], ["labels", "Этикетки", null, true],
   ["history", "История", null, true],
-  ["money", "Деньги", "owner"], ["reports", "Отчёты", "owner"], ["more", "Ещё", "owner"]];
+  ["cost", "Себестоимость", "owner", true], ["money", "Деньги", "owner"], ["reports", "Отчёты", "owner"], ["more", "Ещё", "owner"]];
 function drawNav() {
   $("#nav").replaceChildren(h("b", null, "Склад"), h("small", null, state.me.user.name),
     ...PAGES.filter((p) => !p[2] || atLeast(p[2])).map(([id, label, only, wide]) => h("button", { type: "button",
@@ -891,6 +894,7 @@ async function render() {
     else if (state.page === "invoices") content = await invoicesPage();
     else if (state.page === "labels") content = await labelsPage();
     else if (state.page === "boxes") content = await boxesPage();
+    else if (state.page === "cost") content = await costPage();
     else if (state.page === "money") content = await moneyPage();
     else if (state.page === "reports") content = await reportsPage();
     else if (state.page === "history") content = docsPage("История", state.docs, "Операций ещё не было. Приход и расход записываются в разделе «Остатки».", false);

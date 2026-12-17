@@ -108,7 +108,7 @@ class Money:
                 price = as_int(item.get("price") or 0, "Цена")
                 self.db.run("UPDATE doc_lines SET price=? WHERE id=?", price, line["id"])
                 if price and d["type"] == "supply" and d["status"] == "received":
-                    self.db.run("UPDATE products SET cost=? WHERE id=?", price, line["product_id"])
+                    self.db.run("UPDATE products SET cost=?, cost_cny=0, cost_usd=0 WHERE id=?", price, line["product_id"])
                 elif price and d["type"] == "ship" and d["channel"] != "uzum":
                     self.db.run("UPDATE products SET price=? WHERE id=?", price, line["product_id"])
             self.sklad.event(user["id"], d["id"], f"{self.sklad.title(d)}: внесены цены")

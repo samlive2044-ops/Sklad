@@ -19,7 +19,7 @@ from urllib.parse import urlencode
 import aiohttp
 
 from .core import TZ, Sklad, SkladError, as_int, clean, need, now, picture, today
-from .uzum import shown_number
+from .uzum import invoice_state, shown_number
 
 log = logging.getLogger("cabinet")
 
@@ -31,6 +31,7 @@ MAX_SKUS = 200
 MAX_QTY = 100_000
 LEAD_MS = 3600 * 1000  # the cabinet offers dates starting one hour from now
 YEAR_MS = 365 * 86400 * 1000
+FINE_WINDOW = 48 * 3600  # closer to the date than this, Uzum fines a cancellation
 PAUSE = 600  # a cabinet that refused the sign-in is left alone, so Uzum does not lock it
 
 NOT_SET = "Кабинет не подключён. Владелец вводит логин и пароль: «Ещё» → «Вход в кабинет»."
@@ -422,6 +423,49 @@ class SellerCabinet:
             self.used[token] = time.time()
             self.sklad.db.run("UPDATE uzum_invoices SET slot=? WHERE id=?", time_from // 1000, row["id"])
             self.sklad.event(user["id"], row["doc_id"], f"Изменена дата поставки №{row['number']} ({row['shop']})")
+
+    # ---------- cancel ----------
+    async def cancel(self, user: dict, invoice_id, return_goods: bool = False, accept_fine: bool = False) -> dict:
+        """The cabinet's «Отменить поставку». It cannot be taken back, so everything is checked first."""
+        need(user, 2)
+        db = self.sklad.db
+        async with self.lock:
+            row = self._invoice(invoice_id)
+            if row["canceled"]:
+                raise CabinetError("Эта накладная уже отменена")
+            if invoice_state(row) != "waiting":
+                raise CabinetError("Uzum уже принимает или принял этот товар: отменить накладную нельзя")
+            if row["slot"] and row["slot"] - now() < FINE_WINDOW and not accept_fine:
+                raise CabinetError("До приёмки меньше 48 часов: Uzum назначит штраф. "
+                                   "Обновите страницу и подтвердите отмену со штрафом")
+            login = await self.login_for(row["shop_id"])
+            try:
+                await self.call(login, "POST", f"/seller/shop/{row['shop_id']}/invoice/cancelInvoice", {"id": row["id"]})
+            except ConnectionError:
+                raise CabinetError("Связь с Uzum оборвалась. Накладная могла отмениться, а могла и нет: "
+                                   "проверьте кабинет Uzum.") from None
+
+            returned, warning, doc_id = False, "", row["doc_id"]
+            if doc_id and return_goods:
+                others = db.one("SELECT COUNT(*) n FROM uzum_invoices WHERE doc_id=? AND id<>? AND canceled=0",
+                                doc_id, row["id"])["n"]
+                if others:
+                    warning = f"Товар не возвращён: в отгрузке №{doc_id} есть ещё накладные"
+                else:
+                    try:
+                        self.sklad.act(user, doc_id, "cancel", {})
+                        returned = True
+                    except SkladError as e:
+                        warning = f"Накладная отменена, но товар не возвращён: {e}"
+            with db.tx():
+                db.run("UPDATE uzum_invoices SET canceled=1, status='CANCELED', status_text='Отменена из склада', "
+                       "doc_id=NULL, announced='done', act_state=2 WHERE id=?", row["id"])
+                self.sklad.event(user["id"], doc_id, f"Отменена накладная Uzum №{row['number']} ({row['shop']})")
+                self.sklad.notify(f"❌ Накладная №{row['number']} отменена\nИП: {row['account']}\nМагазин: {row['shop']}\n"
+                                  f"В накладной: {row['total']} шт\nОтменил: {user['name']}"
+                                  + ("\nТовар вернулся на склад" if returned else ""), "invoice")
+        log.info("supply %s canceled in shop %s", row["number"] or "?", row["shop_id"])
+        return {"returned": returned, "warning": warning}
 
     # ---------- create ----------
     async def create(self, user: dict, data: dict) -> dict:

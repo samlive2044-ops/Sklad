@@ -1,3 +1,4 @@
 aiogram>=3.13,<4
 openpyxl>=3.1
 segno>=1.6
+pillow>=10

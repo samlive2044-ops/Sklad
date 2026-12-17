@@ -49,7 +49,7 @@ class Forbidden(SkladError):
     pass
 
 
-VERSION = "4.6"  # shown by /start and on the supplies screen: one screenshot says what is deployed
+VERSION = "4.9"  # shown by /start and on the supplies screen: one screenshot says what is deployed
 
 
 # topics of the warehouse group, in the order they are created; the key is the kind of a notification
@@ -88,6 +88,17 @@ def clean(value, limit: int = 200) -> str:
 def need(user: dict, rank: int):
     if not user or not user.get("active") or RANK.get(user.get("role"), 0) < rank:
         raise Forbidden("Недостаточно прав")
+
+
+def money_value(value, what: str) -> float:
+    text = str(value if value is not None else "").replace(" ", "").replace(",", ".")
+    try:
+        number = float(text or 0)
+    except ValueError:
+        raise SkladError(f"{what}: нужно число") from None
+    if not 0 <= number <= 1_000_000_000:
+        raise SkladError(f"{what}: нужно число от 0")
+    return round(number, 4)
 
 
 def day(value) -> str:
@@ -278,6 +289,8 @@ class Sklad(Boxes):
             row["cost"] = old.get("cost", 0)
             if user["role"] == "owner" and "cost" in data:
                 row["cost"] = as_int(data.get("cost") or 0, "Себестоимость")
+                if old and row["cost"] != old["cost"]:  # typed in sum: the old currency price no longer applies
+                    row["cost_cny"] = row["cost_usd"] = 0
             row["price"] = old.get("price", 0)
             if user["role"] == "owner" and "price" in data:
                 row["price"] = as_int(data.get("price") or 0, "Цена продажи")
@@ -296,6 +309,38 @@ class Sklad(Boxes):
                                   *[row[c] for c in cols], now())
             self.event(user["id"], None, f"Товар сохранён: {row['name']}")
             return pid
+
+    # ---------------------------------------------------------------- cost price in yuan and dollars
+    def rates(self) -> dict:
+        return {k: float(self.db.setting("rate_" + k, "0") or 0) for k in ("cny", "usd")}
+
+    def set_rates(self, user: dict, cny, usd) -> dict:
+        need(user, 3)
+        with self.db.tx():
+            cny, usd = money_value(cny, "Курс юаня"), money_value(usd, "Курс доллара")
+            self.db.set_setting("rate_cny", cny)
+            self.db.set_setting("rate_usd", usd)
+            # prices typed in a currency follow the new rate; without that rate the old sum stays
+            self.db.run("UPDATE products SET cost=CAST(ROUND(cost_cny*?+cost_usd*?) AS INTEGER) "
+                        "WHERE (cost_cny>0 OR cost_usd>0) AND (cost_cny=0 OR ?>0) AND (cost_usd=0 OR ?>0)",
+                        cny, usd, cny, usd)
+        return self.rates()
+
+    def set_cost(self, user: dict, ids: list, cny=0, usd=0, cost=0) -> int:
+        """Yuan and dollars are added together (the goods and their delivery); without them the sum is typed."""
+        need(user, 3)
+        cny, usd = money_value(cny, "Цена в юанях"), money_value(usd, "Цена в долларах")
+        rate = self.rates()
+        if cny and not rate["cny"]:
+            raise SkladError("Сначала впишите курс юаня")
+        if usd and not rate["usd"]:
+            raise SkladError("Сначала впишите курс доллара")
+        total = round(cny * rate["cny"] + usd * rate["usd"]) if cny or usd else round(money_value(cost, "Себестоимость"))
+        with self.db.tx():
+            for pid in ids:
+                self.db.run("UPDATE products SET cost=?, cost_cny=?, cost_usd=? WHERE id=?",
+                            total, cny, usd, self.product(pid)["id"])
+        return total
 
     def set_photo(self, user: dict, pid: int, name: str) -> str:
         need(user, 2)
@@ -501,7 +546,7 @@ class Sklad(Boxes):
                 "stale": have > 0 and sold <= 0 and p["created_at"] < since,
             }
             if user["role"] == "owner":
-                row["cost"] = p["cost"]
+                row.update(cost=p["cost"], cost_cny=p["cost_cny"], cost_usd=p["cost_usd"])
             rows.append(row)
         return rows
 
@@ -509,7 +554,8 @@ class Sklad(Boxes):
         need(user, 1)
         p = self.product(pid)
         if user["role"] != "owner":
-            p.pop("cost", None)
+            for key in ("cost", "cost_cny", "cost_usd"):
+                p.pop(key, None)
             p.pop("price", None)
         cells = {r["warehouse_id"]: r["cell"] for r in self.db.q("SELECT * FROM cells WHERE product_id=?", p["id"])}
         places = [{"id": w["id"], "name": w["name"], "good": self.balance(p["id"], w["id"]),
@@ -774,7 +820,7 @@ class Sklad(Boxes):
                     self.db.run("UPDATE doc_lines SET done_qty=?, defect_qty=? WHERE id=?", good, bad, l["id"])
                     price = self.db.one("SELECT price FROM doc_lines WHERE id=?", l["id"])["price"]
                     if price and good:  # cost price is the price of the latest purchase
-                        self.db.run("UPDATE products SET cost=? WHERE id=?", price, l["product_id"])
+                        self.db.run("UPDATE products SET cost=?, cost_cny=0, cost_usd=0 WHERE id=?", price, l["product_id"])
                     short = l["qty"] - good - bad
                     note = f"• {l['name']} — {good} шт"
                     if bad:

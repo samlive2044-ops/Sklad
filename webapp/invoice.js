@@ -48,7 +48,8 @@ function supplyCard(i, redraw) {
     h("div", { class: "actions" },
       waiting(i) ? h("button", { class: "btn", type: "button", onclick: () => dateForm(i, redraw) }, "🕒 Изменить дату") : null,
       i.state !== "canceled" ? h("button", { class: "btn", type: "button", onclick: () => download("act", i.id) }, "📄 Акт отправки") : null,
-      !i.doc_id && i.state !== "canceled" ? h("button", { class: "btn primary", type: "button", onclick: () => writeOffForm(i) }, "📤 Списать со склада") : null));
+      !i.doc_id && i.state !== "canceled" ? h("button", { class: "btn primary", type: "button", onclick: () => writeOffForm(i) }, "📤 Списать со склада") : null,
+      i.state === "waiting" && atLeast("senior") ? h("button", { class: "btn danger", type: "button", onclick: () => cancelForm(i, redraw) }, "✖ Отменить накладную") : null));
 }
 
 // an empty list must explain itself: one screenshot of this block is enough to find the reason
@@ -67,34 +68,59 @@ async function invoicesPage() {
   const owner = atLeast("owner");
   const group = (i) => (owner ? `${i.account} · ${i.shop}` : i.shop);
   const all = r.invoices.filter(inIp);
-  const open = all.filter(waiting).sort((a, b) => (a.slot || 9e12) - (b.slot || 9e12));
-  const ahead = open.filter((i) => i.slot && daysLeft(i.slot) >= 0);
-  const soon = ahead.filter((i) => daysLeft(i.slot) <= 4);
+  const host = h("div");
+  const words = () => state.invQ.trim().toLowerCase();
+  const has = (v) => String(v || "").toLowerCase().includes(words());
+  const goodsFound = (i) => i.items.filter((x) => has(x.name) || has(x.title) || has(x.barcode));
+  const found = (i) => !words() || has(i.shop) || has(i.number) || (owner && has(i.account)) || goodsFound(i).length > 0;
   const tab = (id, label) => h("button", { type: "button", class: "btn" + (state.inv === id ? " primary" : ""),
     "aria-pressed": String(state.inv === id), onclick: () => { state.inv = id; state.invShown = 30; render(); } }, label);
+  const draw = () => {
   const shown = state.invShown || 30;
-  const finished = all.filter((i) => !waiting(i)).sort((a, b) => finishedDay(b).localeCompare(finishedDay(a)));
-  const count = state.inv === "done" ? finished.length : open.length;
+  const finished = all.filter((i) => !waiting(i) && found(i)).sort((a, b) => finishedDay(b).localeCompare(finishedDay(a)));
+  const queue = open.filter(found);
+  const count = state.inv === "done" ? finished.length : queue.length;
+  const card = (i) => {
+    const el = supplyCard(i, render);
+    const goods = words() ? goodsFound(i) : [];
+    if (goods.length) el.querySelector(".actions").before(h("p", { class: "found" },
+      "🔎 " + goods.slice(0, 5).map((x) => `${x.name} — ${num(x.qty)} шт`).join("; ")));
+    return el;
+  };
   let list;
-  if (state.inv === "done") list = finished.slice(0, shown).map((i) => supplyCard(i, render));
+  if (state.inv === "done") list = finished.slice(0, shown).map(card);
   else if (state.inv === "shops") {
     const groups = new Map();
-    const ordered = [...open].sort((a, b) => group(a).localeCompare(group(b), "ru"));
+    const ordered = [...queue].sort((a, b) => group(a).localeCompare(group(b), "ru"));
     for (const i of ordered.slice(0, shown)) {
       const key = group(i);
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(i);
     }
     list = [...groups]
-      .flatMap(([name, items]) => [h("h2", null, name), ...items.map((i) => supplyCard(i, render))]);
-  } else list = open.slice(0, shown).map((i) => supplyCard(i, render));
+      .flatMap(([name, items]) => [h("h2", null, name), ...items.map(card)]);
+  } else list = queue.slice(0, shown).map(card);
   if (count > shown) {
-    list.push(h("button", { class: "btn wide", type: "button", onclick: () => { state.invShown = shown + 30; render(); } },
+    list.push(h("button", { class: "btn wide", type: "button", onclick: () => { state.invShown = shown + 30; draw(); } },
       `Показать ещё (${num(count - shown)})`));
   }
+  if (words() && !list.length) host.replaceChildren(h("div", { class: "card empty" }, "Ничего не найдено."));
+  else host.replaceChildren(...(list.length ? list : [h("div", { class: "card empty" },
+      r.uzum?.busy ? h("p", null, "Накладные сейчас загружаются из Uzum. Первый раз это несколько минут, потом обновите страницу.") : null,
+      h("p", null, !r.known ? "Накладных из Uzum ещё нет." : state.inv === "done" ? "Принятых накладных пока нет." : "Поставок с датой впереди пока нет."),
+      r.known && state.inv !== "done" ? h("p", { class: "sub" }, `Всего накладных из Uzum: ${num(r.known)}. Без даты и с прошедшей датой не показываются.`) : null),
+    state.inv === "done" ? null : supplyFacts(r.facts)].filter(Boolean)));
+  };
+  const open = all.filter(waiting).sort((a, b) => (a.slot || 9e12) - (b.slot || 9e12));
+  const search = h("input", { type: "search", value: state.invQ, placeholder: "Поиск по товару или магазину",
+    "aria-label": "Поиск по товару или магазину", oninput: (e) => { state.invQ = e.target.value; state.invShown = 30; draw(); } });
+  const ahead = open.filter((i) => i.slot && daysLeft(i.slot) >= 0);
+  const soon = ahead.filter((i) => daysLeft(i.slot) <= 4);
+  draw();
   return [
     h("div", { class: "head" }, h("h1", null, "Поставки на склад")),
     ipPicker(render),
+    h("div", { class: "filters" }, search),
     h("div", { class: "kpis" },
       h("div", { class: "kpi" }, h("span", null, "📅 Ближайшая"), h("strong", null, ahead.length ? shortDay(ahead[0].slot) : "—"),
         ahead.length ? h("span", null, `${leftText(daysLeft(ahead[0].slot))} · ${ahead[0].shop}`) : null),
@@ -103,11 +129,7 @@ async function invoicesPage() {
     h("div", { class: "actions" }, tab("date", "По дате"), tab("shops", owner ? "По ИП и магазинам" : "По магазинам"), tab("done", "Принятые")),
     h("button", { class: "btn primary wide", type: "button", onclick: () => newSupply() }, "➕ Создать поставку в Uzum"),
     uzumLine(), // when it was loaded, what failed, and «Обновить из Uzum»
-    ...(list.length ? list : [h("div", { class: "card empty" },
-      r.uzum?.busy ? h("p", null, "Накладные сейчас загружаются из Uzum. Первый раз это несколько минут, потом обновите страницу.") : null,
-      h("p", null, !r.known ? "Накладных из Uzum ещё нет." : state.inv === "done" ? "Принятых накладных пока нет." : "Поставок с датой впереди пока нет."),
-      r.known && state.inv !== "done" ? h("p", { class: "sub" }, `Всего накладных из Uzum: ${num(r.known)}. Без даты и с прошедшей датой не показываются.`) : null)]),
-    list.length || state.inv === "done" ? null : supplyFacts(r.facts),
+    host,
   ];
 }
 
@@ -250,6 +272,20 @@ async function dateForm(i, redraw) {
     slot.replaceChildren(...(slots.length ? slots.map((s) => h("option", { value: s.from }, `${s.date} ${s.time}`))
       : [h("option", { value: "" }, "Свободных дат нет")]));
   } catch (e) { slot.replaceChildren(h("option", { value: "" }, "Даты не загрузились")); toast(e.message); }
+}
+
+function cancelForm(i, redraw) {
+  const fine = i.slot && i.slot - Date.now() / 1000 < 48 * 3600;
+  const back = h("input", { type: "checkbox", checked: true });
+  openDialog("Отменить накладную?",
+    h("p", { class: "sub" }, [`Накладная №${i.number}`, atLeast("owner") && i.account, i.shop, `${num(i.total)} шт`].filter(Boolean).join(" · ")),
+    h("p", { class: fine ? "error" : "sub" }, fine ? "До приёмки меньше 48 часов: Uzum назначит штраф." : "Отмена бесплатная: до приёмки больше 48 часов."),
+    h("p", null, "Накладная отменится в кабинете Uzum. Вернуть её будет нельзя."),
+    i.doc_id ? h("label", { class: "check" }, back, " Вернуть товар на склад") : null,
+    submit("Да, отменить накладную", async () => {
+      const r = await api("/api/cabinet/cancel", { id: i.id, return_goods: Boolean(i.doc_id) && back.checked, accept_fine: Boolean(fine) });
+      closeDialog(); toast(r.warning || "Накладная отменена"); await refresh();
+    }));
 }
 
 function writeOffForm(i) {

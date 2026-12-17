@@ -557,6 +557,7 @@ def invoice_list(sklad: Sklad, user: dict, limit: int = 300) -> list[dict]:
         for i in json.loads(r["items"] or "[]"):
             sku = skus.get(i["sku_id"], {})
             items.append({"name": (sku_code(sku) if sku else "") or sku.get("title") or i["title"],
+                          "title": sku.get("title") or i["title"],
                           "barcode": sku.get("barcode") or "", "image": picture(sku.get("image")),
                           "qty": i["qty"], "accepted": i["accepted"]})
         out.append({k: r[k] for k in ("id", "account", "shop", "number", "status_text", "created", "accepted_at",

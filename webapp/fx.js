@@ -17,6 +17,7 @@ const FX = (() => {
     invoices: "M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7",
     returns: "M9 4L4 9l5 5 M4 9h10a6 6 0 0 1 0 12h-3",
     labels: "M3 12V3h9l9 9-9 9z M8 8h.01",
+    cost: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M15 9h-4.5a1.5 1.5 0 0 0 0 3h3a1.5 1.5 0 0 1 0 3H9 M12 7v10",
     boxes: "M3 7l9-4 9 4v10l-9 4-9-4z M3 7l9 4 9-4 M12 11v10",
     history: "M12 7v5l3 2 M4 12a8 8 0 1 0 2.4-5.7 M4 3v4h4",
     money: "M3 6h18v12H3z M12 9.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5",

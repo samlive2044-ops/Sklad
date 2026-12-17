@@ -1,6 +1,7 @@
 """Website and Telegram Mini App: the same pages and JSON API for both."""
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import logging
@@ -10,6 +11,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import aiohttp
 import segno
 from aiohttp import web
 from aiogram.utils.web_app import safe_parse_webapp_init_data
@@ -354,6 +356,11 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         await seller().set_date(request["user"], d.get("id"), d.get("time_from"), str(d.get("token") or ""))
         return web.json_response({"ok": True})
 
+    async def cabinet_cancel(request):
+        d = await body(request)
+        return web.json_response(await seller().cancel(request["user"], d.get("id"), bool(d.get("return_goods")),
+                                                       bool(d.get("accept_fine"))))
+
     async def invoice_write_off(request):
         d = await body(request)
         if not cabinet:
@@ -408,12 +415,48 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         kind = {"jpg": "jpeg"}.get(name[-3:], name.rsplit(".", 1)[1])
         return web.Response(body=(photos / name).read_bytes(), content_type=f"image/{kind}")
 
+    async def pictures(rows) -> dict:
+        """Thumbnails for the cost table: our own photos and the pictures of the Uzum cards, nothing else."""
+        gate, found = asyncio.Semaphore(8), {}
+
+        async def one(session, pid, url):
+            content = None
+            if url.startswith("/photo/") and (photos / url[7:]).is_file():
+                content = (photos / url[7:]).read_bytes()
+            elif url.startswith("https://images.uzum.uz/"):
+                try:
+                    async with gate, session.get(url, allow_redirects=False) as answer:
+                        if answer.status == 200 and (answer.content_length or 0) < 3 * 1024 * 1024:
+                            content = await answer.read()
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    pass  # the table keeps the link instead
+            small = excel.thumbnail(content) if content else None
+            if small:
+                found[pid] = small
+
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            await asyncio.gather(*(one(session, r["id"], r["image"] or "") for r in rows[:1500]))
+        return found
+
     async def docs(request):
         u = request["user"]
         items = sklad.docs(u, open_only=request.query.get("open") == "1")
         for d in items:
             d["actions"] = sklad.actions(u, d)
         return web.json_response({"docs": items})
+
+    async def rates(request):
+        need(request["user"], 3)
+        return web.json_response(sklad.rates())
+
+    async def rates_save(request):
+        data = await body(request)
+        return web.json_response(sklad.set_rates(request["user"], data.get("cny"), data.get("usd")))
+
+    async def cost_save(request):
+        data = await body(request)
+        total = sklad.set_cost(request["user"], list(data.get("ids") or [])[:5000], data.get("cny"), data.get("usd"), data.get("cost"))
+        return web.json_response({"cost": total})
 
     async def box_list(request):
         return web.json_response(sklad.boxes(request["user"], request.query.get("warehouse")))
@@ -493,17 +536,17 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         """Downloads do not carry the Mini App header, so they get a short lived one time address."""
         data = await body(request)
         u = request["user"]
-        kind = data.get("kind") if data.get("kind") in ("template", "backup", "act") else "stock"
+        kind = data.get("kind") if data.get("kind") in ("template", "backup", "act", "cost") else "stock"
         if kind == "act":
             number = as_int(data.get("id"), "Накладная", 1)
             return web.json_response({"url": f"/download?k=act&id={number}&t={sklad.make_token(u['id'], kind, 300)}"})
-        if kind == "backup":
+        if kind in ("backup", "cost"):
             need(u, 3)
         token = sklad.make_token(u["id"], kind, 300)
         return web.json_response({"url": f"/download?k={kind}&t={token}"})
 
     async def download(request):
-        kind = request.query.get("k") if request.query.get("k") in ("template", "backup", "act") else "stock"
+        kind = request.query.get("k") if request.query.get("k") in ("template", "backup", "act", "cost") else "stock"
         user = sklad.check_token(request.query.get("t", ""), kind, consume=True)
         if not user:
             return simple_page("<h1>Ссылка не действует</h1><p>Нажмите «Скачать» ещё раз.</p>")
@@ -523,8 +566,13 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
             copy.unlink()  # the temporary copy made above
             return web.Response(body=content, headers={
                 "Content-Disposition": f'attachment; filename="{copy.name}"', "Content-Type": "application/octet-stream"})
-        content = excel.template() if kind == "template" else excel.export_stock(sklad, user)
-        name = "shablon.xlsx" if kind == "template" else f"ostatki-{time.strftime('%Y-%m-%d')}.xlsx"
+        if kind == "cost":
+            found = await pictures(excel.cost_rows(sklad, user))
+            content, name = excel.cost_template(sklad, user, public_url.rstrip("/"), found), "sebestoimost.xlsx"
+        elif kind == "template":
+            content, name = excel.template(), "shablon.xlsx"
+        else:
+            content, name = excel.export_stock(sklad, user), f"ostatki-{time.strftime('%Y-%m-%d')}.xlsx"
         return web.Response(body=content, headers={
             "Content-Disposition": f'attachment; filename="{name}"',
             "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"})
@@ -538,7 +586,7 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         result = excel.import_products(sklad, request["user"], upload.file.read(), form.get("warehouse_id"))
         return web.json_response(result)
 
-    app = web.Application(middlewares=[guard], client_max_size=6 * 1024 * 1024)
+    app = web.Application(middlewares=[guard], client_max_size=16 * 1024 * 1024)
     app.add_routes([
         web.get("/", page("index.html", "text/html")),
         web.get("/static/app.css", page("app.css", "text/css")),
@@ -552,6 +600,7 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         web.get("/api/boxes", box_list), web.get("/api/box", box_one), web.post("/api/boxes", box_add),
         web.post("/api/box/place", box_place), web.post("/api/box/item", box_item), web.get("/api/pick", pick),
         web.get("/api/qr", qr),
+        web.get("/api/rates", rates), web.post("/api/rates", rates_save), web.post("/api/cost", cost_save),
         web.get("/static/i18n.js", page("i18n.js", "application/javascript")), web.get("/static/uz.js", dictionary),
         web.post("/api/lang", language), web.post("/api/card-name", card_name),
         web.get("/sw.js", page("sw.js", "application/javascript")), web.get("/photo/{name}", photo),
@@ -574,7 +623,7 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         web.get("/api/cabinet/groups", cabinet_groups), web.get("/api/cabinet/skus", cabinet_skus),
         web.post("/api/cabinet/stocks", cabinet_stocks), web.post("/api/cabinet/slots", cabinet_slots),
         web.post("/api/cabinet/create", cabinet_create), web.get("/api/cabinet/dates", cabinet_dates),
-        web.post("/api/cabinet/date", cabinet_set_date), web.post("/api/invoices/write-off", invoice_write_off),
+        web.post("/api/cabinet/date", cabinet_set_date), web.post("/api/cabinet/cancel", cabinet_cancel), web.post("/api/invoices/write-off", invoice_write_off),
         web.get("/api/docs", docs), web.post("/api/docs", doc_create),
         web.post("/api/doc/act", doc_act), web.get("/api/product", product_card),
         web.post("/api/product", product_save), web.post("/api/product/archive", product_archive),

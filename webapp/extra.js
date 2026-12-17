@@ -179,9 +179,9 @@ async function reportsPage() {
     try {
       const q = new URLSearchParams({ kind, from: from.value, to: to.value, days: days.value || 45 });
       const r = await api("/api/report?" + q);
-      const inIp = (uz) => !state.acc || (uz || []).some(mine);
-      if (kind === "uzum" && state.acc) {
-        const keep = (x) => x.account === state.acc && (!state.shop || x.shop === state.shop);
+      const inIp = (uz) => !picked() || (uz || []).some(mine);
+      if (kind === "uzum" && picked()) {
+        const keep = (x) => (!state.acc || x.account === state.acc) && (!state.shop || x.shop === state.shop);
         r.shops = r.shops.filter(keep); r.top = r.top.filter(keep);
       }
       if (kind === "uzum") out.replaceChildren(...[
@@ -215,6 +215,106 @@ async function reportsPage() {
     kind === "purchase" ? field("На сколько дней нужен запас", days)
       : kind === "uzum" ? null : h("div", { class: "row dates" }, field("С даты", from), field("По дату", to)),
     out].filter(Boolean);
+}
+
+// ---------------------------------------------------------------- cost price: owner only
+const costView = { q: "", shop: "", empty: false, shown: 60 };
+
+async function costPage() {
+  const rate = await api("/api/rates");
+  const list = h("div"), totals = h("div", { class: "kpis" });
+  let found = [];
+  const shops = [...new Set(state.rows.flatMap((r) => r.shops || []))].sort();
+  if (costView.shop && !shops.includes(costView.shop)) costView.shop = "";
+  const count = () => {
+    const sum = (f) => state.rows.reduce((s, r) => s + f(r), 0);
+    const tile = (label, value) => h("div", { class: "kpi" }, h("span", null, label), h("strong", null, num(value)));
+    const mine = sum((r) => r.good * r.cost), uzum = sum((r) => (r.fbo || 0) * r.cost);
+    totals.replaceChildren(tile("Мой склад, шт", sum((r) => r.good)), tile("Мой склад, сум", mine),
+      tile("Uzum FBO, шт", sum((r) => r.fbo || 0)), tile("Uzum FBO, сум", uzum), tile("Всего, сум", mine + uzum),
+      tile("SKU без себестоимости", state.rows.filter((r) => !r.cost).length));
+  };
+  const priceRow = (r) => {
+    const input = (value, label) => h("input", { type: "number", min: "0", step: "any", inputmode: "decimal", value: value || "",
+      placeholder: "0", "aria-label": label + ": " + r.name });
+    const cny = input(r.cost_cny, "Цена в Китае, ¥"), usd = input(r.cost_usd, "Карго за 1 шт, $"), cost = input(r.cost, "Сум");
+    const stock = () => r.good + (r.fbo || 0);
+    const total = h("b", null, num(stock() * r.cost));
+    const parts = h("span", { class: "sub" });
+    const split = () => { parts.textContent = r.cost_cny || r.cost_usd
+      ? tr(`Цена ${num(Math.round((r.cost_cny || 0) * rate.cny))} + карго ${num(Math.round((r.cost_usd || 0) * rate.usd))} сум`) : ""; };
+    split();
+    const save = async (rows) => {
+      const typed = { cny: cny.value, usd: usd.value, cost: cost.value };
+      try {
+        const answer = await api("/api/cost", { ids: rows.map((x) => x.id), ...typed });
+        rows.forEach((x) => Object.assign(x, { cost: answer.cost, cost_cny: Number(typed.cny) || 0, cost_usd: Number(typed.usd) || 0 }));
+        if (rows.length > 1) return draw(), count(), toast("Сохранено");
+        cost.value = answer.cost || ""; total.textContent = num(stock() * answer.cost); split(); count(); toast("Сохранено");
+      } catch (e) { toast(e.message); }
+    };
+    [cny, usd, cost].forEach((el) => el.addEventListener("change", () => {
+      if (el === cost) cny.value = usd.value = ""; // typed in sum: no currency price
+      save([r]);
+    }));
+    const same = state.rows.filter((x) => x.group === r.group);
+    const cell = (label, control) => h("label", null, h("span", { class: "sub" }, label), control);
+    return h("div", { class: "card costrow" }, thumb(r.image, r.name, "thumb"),
+      h("div", { class: "costname" }, h("b", null, r.sku || r.name), h("span", { class: "sub" }, (r.shops || []).join(", ")),
+        h("span", null, pick(r.card, r.card_uz) || r.name)),
+      h("div", { class: "costcells" }, cell("Цена в Китае, ¥", cny), cell("Карго за 1 шт, $", usd), cell("1 шт, сум", cost),
+        h("div", null, h("span", { class: "sub" }, `склад ${num(r.good)} · Uzum ${num(r.fbo || 0)}`), total)),
+      parts,
+      same.length > 1 ? h("button", { class: "btn", type: "button", onclick: () => {
+        if (confirm(`Поставить эту цену всем ${same.length} SKU карточки?`)) save(same);
+      } }, `Всем ${same.length} SKU карточки`) : null);
+  };
+  const many = [["Цена в Китае, ¥", "cny"], ["Карго за 1 шт, $", "usd"], ["1 шт, сум", "cost"]].map(([label, key]) =>
+    [key, label, h("input", { type: "number", min: "0", step: "any", inputmode: "decimal", placeholder: "0" })]);
+  const manyButton = h("button", { class: "btn primary", type: "button", onclick: async () => {
+    const typed = Object.fromEntries(many.map(([key, , el]) => [key, el.value]));
+    if (!Object.values(typed).some(Number)) return toast("Впишите цену");
+    if (!confirm(`Поставить эту цену всем найденным: ${found.length} SKU?`)) return;
+    try {
+      await api("/api/cost", { ids: found.map((r) => r.id), ...typed });
+      await refresh(); toast("Сохранено");
+    } catch (e) { toast(e.message); }
+  } });
+  const draw = () => {
+    const q = costView.q.trim().toLowerCase();
+    const rows = state.rows.filter((r) => (!costView.shop || (r.shops || []).includes(costView.shop)) &&
+      (!costView.empty || !r.cost) && (!q || matches(r, q))).sort((a, b) => b.good - a.good);
+    found = rows;
+    manyButton.textContent = tr(`Поставить всем найденным (${rows.length})`);
+    manyButton.disabled = !rows.length;
+    list.replaceChildren(...[...rows.slice(0, costView.shown).map(priceRow),
+      rows.length > costView.shown ? h("button", { class: "btn wide", type: "button",
+        onclick: () => { costView.shown += 60; draw(); } }, `Показать ещё (${num(rows.length - costView.shown)})`) : null,
+      rows.length ? null : h("div", { class: "card empty" }, "Ничего не найдено.")].filter(Boolean));
+  };
+  const reset = () => { costView.shown = 60; draw(); };
+  const search = h("input", { type: "search", value: costView.q, placeholder: "Поиск по товару или магазину",
+    "aria-label": "Поиск по товару или магазину", oninput: (e) => { costView.q = e.target.value; reset(); } });
+  const shop = select([["", "Все магазины"], ...shops.map((s) => [s, s])], costView.shop, () => { costView.shop = shop.value; reset(); });
+  const empty = h("input", { type: "checkbox", checked: costView.empty || null, onchange: (e) => { costView.empty = e.target.checked; reset(); } });
+  const cnyRate = h("input", { type: "number", min: "0", step: "any", inputmode: "decimal", value: rate.cny || "" });
+  const usdRate = h("input", { type: "number", min: "0", step: "any", inputmode: "decimal", value: rate.usd || "" });
+  count(); draw();
+  return [h("div", { class: "head" }, h("h1", null, "Себестоимость"), h("div", { class: "actions" },
+      h("button", { class: "btn", type: "button", onclick: () => download("cost") }, "⬇ Скачать таблицу Excel"),
+      h("button", { class: "btn", type: "button", onclick: () => importForm(true) }, "⬆ Загрузить таблицу"))),
+    h("div", { class: "card" }, h("b", null, "Курс в сумах"), h("div", { class: "row dates" }, field("1 юань ¥", cnyRate), field("1 доллар $", usdRate)),
+      h("p", { class: "sub" }, "Себестоимость 1 штуки = цена в Китае (юани по курсу) плюс карго за штуку (доллары по курсу). Изменили курс и сохранили: все себестоимости пересчитаются."),
+      submit("Сохранить курс", async () => {
+        await api("/api/rates", { cny: cnyRate.value, usd: usdRate.value });
+        toast("Курс сохранён"); await refresh();
+      })),
+    totals,
+    h("div", { class: "filters" }, search, shop, h("label", { class: "check" }, empty, " Только без себестоимости")),
+    h("div", { class: "card" }, h("b", null, "Одна цена сразу многим"),
+      h("p", { class: "sub" }, "Выберите магазин или найдите по SKU и названию, впишите цену и нажмите кнопку."),
+      h("div", { class: "row dates" }, many.map(([, label, el]) => field(label, el))), manyButton),
+    list];
 }
 
 // ---------------------------------------------------------------- labels, like in the Uzum cabinet
