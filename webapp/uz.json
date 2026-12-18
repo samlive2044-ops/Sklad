@@ -941,5 +941,11 @@
  "Штук в партии": "Partiyadagi dona",
  "Карго за 1 шт: ${}": "1 dona kargo: ${}",
  "Готовлю таблицу, подождите до 30 секунд": "Jadval tayyorlanmoqda, 30 soniyagacha kuting",
- "Выберите магазин или найдите по SKU и названию, впишите цену и нажмите кнопку. Пустое поле в ¥ или $ не меняется.": "Do‘konni tanlang yoki SKU va nom bo‘yicha toping, narxni yozib tugmani bosing. ¥ yoki $ dagi bo‘sh maydon o‘zgarmaydi."
+ "Выберите магазин или найдите по SKU и названию, впишите цену и нажмите кнопку. Пустое поле в ¥ или $ не меняется.": "Do‘konni tanlang yoki SKU va nom bo‘yicha toping, narxni yozib tugmani bosing. ¥ yoki $ dagi bo‘sh maydon o‘zgarmaydi.",
+ "📅 Выбрать дату выдачи": "📅 Qaytarish sanasini tanlash",
+ "Выбрать дату выдачи": "Qaytarish sanasini tanlash",
+ "Uzum выдаст товар в выбранное время. То же самое делается в кабинете Uzum.": "Uzum tovarni tanlangan vaqtda beradi. Xuddi shu Uzum kabinetida ham qilinadi.",
+ "Сохранить дату": "Sanani saqlash",
+ "Дата выбрана": "Sana tanlandi",
+ "выдача: {}": "berish: {}"
 }

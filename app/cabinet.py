@@ -424,6 +424,39 @@ class SellerCabinet:
             self.sklad.db.run("UPDATE uzum_invoices SET slot=? WHERE id=?", time_from // 1000, row["id"])
             self.sklad.event(user["id"], row["doc_id"], f"Изменена дата поставки №{row['number']} ({row['shop']})")
 
+    # ---------- the day Uzum hands a return back ----------
+    def _return(self, return_id) -> dict:
+        db = self.sklad.db
+        row = db.one("SELECT * FROM uzum_returns WHERE id=?", as_int(return_id, "Возврат", 1))
+        if not row:
+            raise CabinetError("Возврат не найден")
+        if row["status"] in ("COMPLETED", "CANCELED", "UTILIZED"):
+            raise CabinetError("Этот возврат уже закрыт: дату выдачи выбрать нельзя")
+        shop_id = row["shop_id"] or (db.one("SELECT shop_id FROM uzum_skus WHERE account=? AND shop=? LIMIT 1",
+                                            row["account"], row["shop"]) or {}).get("shop_id")
+        if not shop_id:
+            raise CabinetError("Магазин этого возврата не найден. Нажмите «Обновить из Uzum»")
+        return {**row, "shop_id": shop_id}
+
+    async def return_dates(self, user: dict, return_id) -> list[dict]:
+        need(user, 1)
+        row = self._return(return_id)
+        return _dates(_payload(await self.shop(row["shop_id"], "POST", "/return/time-slot/get", {
+            "invoiceIds": [row["id"]], "timeFrom": int(time.time() * 1000) + 86400 * 1000})))
+
+    async def set_return_date(self, user: dict, return_id, time_from, token: str):
+        need(user, 1)
+        row, time_from = self._return(return_id), _moment(time_from)
+        async with self.lock:
+            if not token or token in self.used:
+                raise CabinetError("Эта кнопка уже сработала. Обновите страницу")
+            await self.shop(row["shop_id"], "POST", f"/return/{row['id']}/time-slot", {"timeFrom": time_from})
+            self.used[token] = time.time()
+            self.sklad.db.run("UPDATE uzum_returns SET slot=?, shop_id=? WHERE id=?", time_from // 1000, row["shop_id"], row["id"])
+            self.sklad.event(user["id"], None, f"Выбрана дата выдачи возврата №{row['number']} ({row['shop']})")
+            self.sklad.notify(f"📅 Дата выдачи возврата №{row['number']} выбрана\nИП: {row['account']}\n"
+                              f"Магазин: {row['shop']}\nВыбрал: {user['name']}", "return")
+
     # ---------- cancel ----------
     async def cancel(self, user: dict, invoice_id, return_goods: bool = False, accept_fine: bool = False) -> dict:
         """The cabinet's «Отменить поставку». It cannot be taken back, so everything is checked first."""

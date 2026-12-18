@@ -360,6 +360,14 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         await seller().set_date(request["user"], d.get("id"), d.get("time_from"), str(d.get("token") or ""))
         return web.json_response({"ok": True})
 
+    async def return_dates(request):
+        return web.json_response({"slots": await seller().return_dates(request["user"], request.query.get("id"))})
+
+    async def return_set_date(request):
+        d = await body(request)
+        await seller().set_return_date(request["user"], d.get("id"), d.get("time_from"), str(d.get("token") or ""))
+        return web.json_response({"ok": True})
+
     async def cabinet_cancel(request):
         d = await body(request)
         return web.json_response(await seller().cancel(request["user"], d.get("id"), bool(d.get("return_goods")),
@@ -655,7 +663,8 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         web.get("/api/cabinet/groups", cabinet_groups), web.get("/api/cabinet/skus", cabinet_skus),
         web.post("/api/cabinet/stocks", cabinet_stocks), web.post("/api/cabinet/slots", cabinet_slots),
         web.post("/api/cabinet/create", cabinet_create), web.get("/api/cabinet/dates", cabinet_dates),
-        web.post("/api/cabinet/date", cabinet_set_date), web.post("/api/cabinet/cancel", cabinet_cancel), web.post("/api/invoices/write-off", invoice_write_off),
+        web.post("/api/cabinet/date", cabinet_set_date), web.post("/api/cabinet/cancel", cabinet_cancel),
+        web.get("/api/cabinet/return-dates", return_dates), web.post("/api/cabinet/return-date", return_set_date), web.post("/api/invoices/write-off", invoice_write_off),
         web.get("/api/docs", docs), web.post("/api/docs", doc_create),
         web.post("/api/doc/act", doc_act), web.get("/api/product", product_card),
         web.post("/api/product", product_save), web.post("/api/product/archive", product_archive),

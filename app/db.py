@@ -87,7 +87,7 @@ COLUMNS = {  # added after version 1: CREATE TABLE above does not change a table
                   "uz_product INTEGER", "uz_sku TEXT DEFAULT ''", "sold30 INTEGER",
                   "uz_title TEXT DEFAULT ''", "variant TEXT DEFAULT ''",
                   "uz_title_uz TEXT DEFAULT ''", "variant_uz TEXT DEFAULT ''"],
-    "uzum_returns": ["work TEXT DEFAULT ''"],
+    "uzum_returns": ["work TEXT DEFAULT ''", "shop_id INTEGER DEFAULT 0", "slot INTEGER DEFAULT 0"],
     "users": ["lang TEXT DEFAULT ''"],
     "outbox": ["kind TEXT DEFAULT ''", "tries INTEGER DEFAULT 0", "next_at INTEGER DEFAULT 0"],
 }

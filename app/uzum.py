@@ -233,7 +233,7 @@ async def fetch_returns(session, token: str, known: dict) -> list[dict]:
                 break
             for r in items:
                 status = _status(r.get("status"))
-                row = {"id": r["id"], "shop": clean(shop.get("name"), 80), "status": status,
+                row = {"id": r["id"], "shop": clean(shop.get("name"), 80), "shop_id": shop["id"], "status": status,
                        "number": clean(r.get("externalNumber") or r["id"], 40), "type": _status(r.get("type")),
                        "created": day(r.get("dateCreated")),
                        "paid_from": day((r.get("paidStorage") or {}).get("startDate")), "items": None}
@@ -332,9 +332,11 @@ def apply_returns(sklad: Sklad, account: str, rows: list[dict]) -> int:
             old = db.one("SELECT * FROM uzum_returns WHERE id=?", r["id"])
             items = json.dumps(r["items"], ensure_ascii=False) if r["items"] is not None else (old or {}).get("items", "[]")
             hidden = old["hidden"] if old else int(first and r["status"] == "COMPLETED")
-            db.run("INSERT OR REPLACE INTO uzum_returns(id,account,shop,number,type,status,created,paid_from,items,doc_id,hidden,work)"
-                   " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", r["id"], account, r["shop"], r["number"], r["type"], r["status"],
-                   r["created"], r["paid_from"], items, (old or {}).get("doc_id"), hidden, (old or {}).get("work", ""))
+            db.run("INSERT OR REPLACE INTO uzum_returns(id,account,shop,number,type,status,created,paid_from,items,doc_id,hidden,work,"
+                   "shop_id,slot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", r["id"], account, r["shop"], r["number"], r["type"],
+                   r["status"], r["created"], r["paid_from"], items, (old or {}).get("doc_id"), hidden,
+                   (old or {}).get("work", ""), r.get("shop_id") or (old or {}).get("shop_id") or 0,
+                   (old or {}).get("slot") or 0)
             if not old and not hidden and r["status"] not in ("CANCELED", "UTILIZED"):
                 fresh += 1
                 if not first:

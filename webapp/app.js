@@ -731,6 +731,23 @@ async function setReturn(r, next, question) {
   try { await api("/api/returns/state", { id: r.id, state: next }); } catch (e) { toast(e.message); }
   refresh();
 }
+async function returnDateForm(r) {
+  const slot = h("select"), token = uid();
+  openDialog("Выбрать дату выдачи", h("p", { class: "sub" }, `Возврат №${r.number}`),
+    h("p", { class: "sub" }, "Uzum выдаст товар в выбранное время. То же самое делается в кабинете Uzum."), field("Дата и время", slot),
+    submit("Сохранить дату", async () => {
+      if (!slot.value) throw new Error("Выберите дату");
+      await api("/api/cabinet/return-date", { id: r.id, time_from: slot.value, token });
+      closeDialog(); toast("Дата выбрана"); refresh();
+    }));
+  slot.replaceChildren(h("option", { value: "" }, "Загружаю даты…"));
+  try {
+    const { slots } = await request("/api/cabinet/return-dates?id=" + r.id);
+    slot.replaceChildren(...(slots.length ? slots.map((s) => h("option", { value: s.from }, `${s.date} ${s.time}`))
+      : [h("option", { value: "" }, "Свободных дат нет")]));
+  } catch (e) { slot.replaceChildren(h("option", { value: "" }, "Даты не загрузились")); toast(e.message); }
+}
+
 function returnCard(r, tab) {
   const open = tab === "new" || tab === "processing";
   return h("div", { class: "card" },
@@ -738,9 +755,12 @@ function returnCard(r, tab) {
       h("span", { class: "tag " + (r.status === "COMPLETED" ? "blue" : "amber") }, RETURN_STATUS[r.status] || r.status)),
     h("span", { class: "sub" }, [atLeast("owner") && r.account && "ИП: " + r.account, r.shop && "магазин: " + r.shop, RETURN_TYPE[r.type], r.created && "создан " + r.created].filter(Boolean).join(" · ")),
     r.paid_from && open ? h("div", null, h("span", { class: "tag red" }, "платное хранение с " + r.paid_from)) : null,
+    r.slot && open ? h("div", null, h("span", { class: "tag blue" }, "выдача: " + new Date(r.slot * 1000).toLocaleString("ru-RU",
+      { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }))) : null,
     h("ul", null, r.lines.length ? r.lines.map((l) => h("li", null, `${l.name} — ${num(l.qty)} шт`)) : h("li", null, "состав пока не получен")),
     h("div", { class: "actions" },
       open && r.lines.length ? h("button", { class: "btn primary", type: "button", onclick: () => acceptForm(r) }, "Принять на склад") : null,
+      open && state.uzum?.enabled ? h("button", { class: "btn", type: "button", onclick: () => returnDateForm(r) }, "📅 Выбрать дату выдачи") : null,
       tab === "new" ? h("button", { class: "btn", type: "button", onclick: () => setReturn(r, "processing") }, "В обработку") : null,
       tab === "processing" ? h("button", { class: "btn", type: "button", onclick: () => setReturn(r, "new") }, "Вернуть в новые") : null,
       open && atLeast("senior") ? h("button", { class: "btn danger", type: "button",

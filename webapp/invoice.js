@@ -35,18 +35,18 @@ function supplyGoods(i) {
 
 function supplyCard(i, redraw) {
   const left = i.slot ? daysLeft(i.slot) : null;
-  const soon = waiting(i) && left !== null && left <= 2;
+  const soon = i.state === "waiting" && left !== null && left <= 2; // Uzum already counting: not an alarm
   const [label, color] = STATE_TAG[i.state];
   return h("div", { class: "card supply" + (soon ? " soon" : "") },
     h("div", { class: "head" }, h("b", { class: "when" }, cardTitle(i)),
-      h("span", { class: "tag " + (soon ? "red" : color) }, waiting(i) && left !== null ? leftText(left) : label)),
+      h("span", { class: "tag " + (soon ? "red" : color) }, i.state === "waiting" && left !== null ? leftText(left) : label)),
     h("p", null, atLeast("owner") ? ["🏢 ", h("b", null, i.account), " · "] : null, "🏬 ", i.shop),
     h("p", { class: "sub" }, [`Накладная №${i.number || "?"}`, label, i.stock && "📍 " + i.stock].filter(Boolean).join(" · ")),
     h("p", null, "📦 ", h("b", null, `${num(i.total)} шт`), i.accepted ? ` · принято ${num(i.accepted)}` : ""),
     supplyGoods(i),
     h("p", { class: "sub" }, i.doc_id ? `Со склада списано: отгрузка №${i.doc_id}` : i.state === "canceled" ? "" : "Со склада ещё не списано."),
     h("div", { class: "actions" },
-      waiting(i) ? h("button", { class: "btn", type: "button", onclick: () => dateForm(i, redraw) }, "🕒 Изменить дату") : null,
+      i.state === "waiting" ? h("button", { class: "btn", type: "button", onclick: () => dateForm(i, redraw) }, "🕒 Изменить дату") : null,
       i.state !== "canceled" ? h("button", { class: "btn", type: "button", onclick: () => download("act", i.id) }, "📄 Акт отправки") : null,
       !i.doc_id && i.state !== "canceled" ? h("button", { class: "btn primary", type: "button", onclick: () => writeOffForm(i) }, "📤 Списать со склада") : null,
       i.state === "waiting" && atLeast("senior") ? h("button", { class: "btn danger", type: "button", onclick: () => cancelForm(i, redraw) }, "✖ Отменить накладную") : null));
