@@ -220,6 +220,16 @@ async function reportsPage() {
 // ---------------------------------------------------------------- cost price: owner only
 const costView = { q: "", shop: "", empty: false, shown: 60 };
 
+// profit of one piece = selling price - Uzum commission - logistics - cost price; the rest follows from it
+function econ(r) {
+  const stock = (r.good || 0) + (r.fbo || 0), price = r.price || 0, logi = r.logi || 0;
+  const pct = r.comm_manual || r.comm_auto || 0, comm = Math.round((price * pct) / 100); // the commission follows the price
+  const profit = price > 0 && r.cost > 0 ? price - comm - logi - r.cost : null;
+  const perDay = (r.sold || 0) / 30;
+  return { stock, price, pct, comm, src: r.comm_manual ? "manual" : pct ? r.comm_src : "", logi, profit, margin: profit === null ? null : Math.round((profit / price) * 1000) / 10,
+    days: perDay > 0 && stock > 0 ? Math.round(stock / perDay) : null };
+}
+
 async function costPage() {
   const rate = await api("/api/rates");
   const list = h("div"), totals = h("div", { class: "kpis" }), byShop = h("div");
@@ -230,9 +240,14 @@ async function costPage() {
     const sum = (f) => state.rows.reduce((s, r) => s + f(r), 0);
     const tile = (label, value) => h("div", { class: "kpi" }, h("span", null, label), h("strong", null, num(value)));
     const mine = sum((r) => r.good * r.cost), uzum = sum((r) => (r.fbo || 0) * r.cost);
+    const gain = state.rows.map(econ).filter((e) => e.profit !== null);
+    const profit = gain.reduce((s, e) => s + e.profit * e.stock, 0), income = gain.reduce((s, e) => s + e.price * e.stock, 0);
     totals.replaceChildren(tile("Мой склад, шт", sum((r) => r.good)), tile("Мой склад, сум", mine),
       tile("Uzum FBO, шт", sum((r) => r.fbo || 0)), tile("Uzum FBO, сум", uzum), tile("Всего, сум", mine + uzum),
-      tile("SKU без себестоимости", state.rows.filter((r) => !r.cost).length));
+      tile("SKU без себестоимости", state.rows.filter((r) => !r.cost).length),
+      tile("Выручка со всего остатка, сум", income), tile("Прибыль со всего остатка, сум", profit),
+      tile("Средняя маржа, %", income ? Math.round((profit / income) * 1000) / 10 : 0),
+      tile("SKU без цены продажи", state.rows.filter((r) => r.cost && !r.price).length));
     const sums = new Map();
     const at = (name) => sums.get(name) || sums.set(name, { name, mine: 0, mineSum: 0, fbo: 0, fboSum: 0 }).get(name);
     for (const r of state.rows) {
@@ -253,7 +268,36 @@ async function costPage() {
     const cny = input(r.cost_cny, "Цена в Китае, ¥"), usd = input(r.cost_usd, "Карго за 1 шт, $"), cost = input(r.cost, "Сум");
     const stock = () => r.good + (r.fbo || 0);
     const total = h("b", null, num(stock() * r.cost));
-    const parts = h("span", { class: "sub" });
+    const parts = h("span", { class: "sub" }), gainLine = h("div", { class: "sub gain" });
+    const price = input(r.price_own, "Цена продажи, сум");
+    price.placeholder = r.price_uzum ? String(r.price_uzum) : "0";
+    const showGain = () => {
+      const e = econ(r);
+      if (!e.price) return gainLine.replaceChildren(tr("Нет цены продажи: впишите её или дождитесь продаж на Uzum"));
+      const note = { card: "по этой карточке", category: "по категории", manual: "ваша" }[e.src];
+      const bits = [tr(`Цена продажи ${num(e.price)}`), tr(`Комиссия ${e.pct}% = ${num(e.comm)}`) + (note ? " (" + tr(note) + ")" : ""),
+        tr(`Логистика ${num(e.logi)}`)];
+      if (e.profit === null) bits.push(tr("Нет себестоимости: прибыль не посчитать"));
+      else bits.push(tr(`Прибыль с 1 шт ${num(e.profit)}`), tr(`Маржа ${e.margin}%`), tr(`Прибыль со всего остатка ${num(e.profit * e.stock)}`),
+        e.days === null ? tr("Продаж за 30 дней нет") : tr(`Хватит на ${num(e.days)} дн.`));
+      if (!e.pct) bits.push(tr("Комиссия неизвестна: впишите процент в поле «Комиссия, %»"));
+      gainLine.textContent = bits.join(" · ");
+    };
+    const pctInput = input(r.comm_manual, "Комиссия, %");
+    pctInput.placeholder = r.comm_auto ? String(r.comm_auto) : "0";
+    pctInput.addEventListener("change", async () => {
+      try {
+        const answer = await api("/api/comm", { ids: [r.id], pct: pctInput.value });
+        r.comm_manual = answer.pct; showGain(); count(); toast("Сохранено");
+      } catch (e) { toast(e.message); }
+    });
+    showGain();
+    price.addEventListener("change", async () => {
+      try {
+        const answer = await api("/api/price", { ids: [r.id], price: price.value });
+        r.price_own = answer.price; r.price = answer.price || r.price_uzum; showGain(); count(); toast("Сохранено");
+      } catch (e) { toast(e.message); }
+    });
     const split = () => { parts.textContent = r.cost_cny || r.cost_usd
       ? tr(`Цена ${num(Math.round((r.cost_cny || 0) * rate.cny))} + карго ${num(Math.round((r.cost_usd || 0) * rate.usd))} сум`) : ""; };
     split();
@@ -263,7 +307,7 @@ async function costPage() {
         const answer = await api("/api/cost", { ids: rows.map((x) => x.id), ...typed });
         rows.forEach((x) => Object.assign(x, { cost: answer.cost, cost_cny: Number(typed.cny) || 0, cost_usd: Number(typed.usd) || 0 }));
         if (rows.length > 1) return draw(), count(), toast("Сохранено");
-        cost.value = answer.cost || ""; total.textContent = num(stock() * answer.cost); split(); count(); toast("Сохранено");
+        cost.value = answer.cost || ""; total.textContent = num(stock() * answer.cost); split(); showGain(); count(); toast("Сохранено");
       } catch (e) { toast(e.message); }
     };
     [cny, usd, cost].forEach((el) => el.addEventListener("change", () => {
@@ -275,9 +319,9 @@ async function costPage() {
     return h("div", { class: "card costrow" }, thumb(r.image, r.name, "thumb"),
       h("div", { class: "costname" }, h("b", null, r.sku || r.name), h("span", { class: "sub" }, (r.shops || []).join(", ")),
         h("span", null, pick(r.card, r.card_uz) || r.name)),
-      h("div", { class: "costcells" }, cell("Цена в Китае, ¥", cny), cell("Карго за 1 шт, $", usd), cell("1 шт, сум", cost),
+      h("div", { class: "costcells" }, cell("Цена в Китае, ¥", cny), cell("Карго за 1 шт, $", usd), cell("1 шт, сум", cost), cell("Цена продажи, сум", price), cell("Комиссия, %", pctInput),
         h("div", null, h("span", { class: "sub" }, `склад ${num(r.good)} · Uzum ${num(r.fbo || 0)}`), total)),
-      parts,
+      parts, gainLine,
       same.length > 1 ? h("button", { class: "btn", type: "button", onclick: () => {
         if (confirm(`Поставить эту цену всем ${same.length} SKU карточки?`)) save(same);
       } }, `Всем ${same.length} SKU карточки`) : null);

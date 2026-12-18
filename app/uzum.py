@@ -299,11 +299,13 @@ def apply_sales(sklad: Sklad, account: str, items: list[dict]) -> int:
                 by_pair.setdefault((r["uz_product"], title), r["sku_id"])
                 by_title.setdefault(title, set()).add(r["sku_id"])
     sold: dict[int, int] = {}
+    money: dict[int, list] = {}  # sku -> [price total, commission total, logistics total] of the pieces sold
     lost = 0
     for item in items:
         if str(item.get("status") or "").upper() == "CANCELED":
             continue
-        units = max(int(item.get("amount") or 0) - int(item.get("cancelled") or 0), 0)
+        whole = int(item.get("amount") or 0)
+        units = max(whole - int(item.get("cancelled") or 0), 0)
         if not units:
             continue
         product, title = item.get("productId"), str(item.get("skuTitle") or "")
@@ -316,9 +318,16 @@ def apply_sales(sklad: Sklad, account: str, items: list[dict]) -> int:
             lost += units
         else:
             sold[sku] = sold.get(sku, 0) + units
+            share = units / whole if whole else 1  # commission and logistics are totals of the whole line
+            m = money.setdefault(sku, [0.0, 0.0, 0.0])
+            m[0] += float(item.get("sellerPrice") or 0) * units
+            m[1] += float(item.get("commission") or 0) * share
+            m[2] += float(item.get("logisticDeliveryFee") or 0) * share
     with db.tx():
         for sku_id in ids:
-            db.run("UPDATE uzum_skus SET sold30=? WHERE sku_id=?", sold.get(sku_id, 0), sku_id)
+            n = sold.get(sku_id, 0)
+            one = [round(x / n) for x in money.get(sku_id, [0, 0, 0])] if n else [0, 0, 0]
+            db.run("UPDATE uzum_skus SET sold30=?, price30=?, comm30=?, log30=? WHERE sku_id=?", n, *one, sku_id)
     return lost
 
 

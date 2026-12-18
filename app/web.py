@@ -492,6 +492,14 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         data = await body(request)
         return web.json_response(sklad.set_rates(request["user"], data.get("cny"), data.get("usd")))
 
+    async def price_save(request):
+        data = await body(request)
+        return web.json_response({"price": sklad.set_price(request["user"], list(data.get("ids") or [])[:5000], data.get("price"))})
+
+    async def comm_save(request):
+        data = await body(request)
+        return web.json_response({"pct": sklad.set_comm(request["user"], list(data.get("ids") or [])[:5000], data.get("pct"))})
+
     async def cost_save(request):
         data = await body(request)
         total = sklad.set_cost(request["user"], list(data.get("ids") or [])[:5000], data.get("cny"), data.get("usd"), data.get("cost"),
@@ -640,7 +648,7 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         web.get("/api/boxes", box_list), web.get("/api/box", box_one), web.post("/api/boxes", box_add),
         web.post("/api/box/place", box_place), web.post("/api/box/item", box_item), web.get("/api/pick", pick),
         web.get("/api/qr", qr),
-        web.get("/api/rates", rates), web.post("/api/rates", rates_save), web.post("/api/cost", cost_save),
+        web.get("/api/rates", rates), web.post("/api/rates", rates_save), web.post("/api/cost", cost_save), web.post("/api/price", price_save), web.post("/api/comm", comm_save),
         web.get("/static/i18n.js", page("i18n.js", "application/javascript")), web.get("/static/uz.js", dictionary),
         web.post("/api/lang", language), web.post("/api/card-name", card_name),
         web.get("/sw.js", page("sw.js", "application/javascript")), web.get("/photo/{name}", photo),

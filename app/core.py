@@ -49,7 +49,7 @@ class Forbidden(SkladError):
     pass
 
 
-VERSION = "5.2"  # shown by /start and on the supplies screen: one screenshot says what is deployed
+VERSION = "5.5"  # shown by /start and on the supplies screen: one screenshot says what is deployed
 
 
 # topics of the warehouse group, in the order they are created; the key is the kind of a notification
@@ -351,6 +351,26 @@ class Sklad(Boxes):
                             total, one_cny, one_usd, p["id"])
         return total
 
+    def set_price(self, user: dict, ids: list, price) -> int:
+        """The selling price typed by the owner; without it the average price of the last 30 days is used."""
+        need(user, 3)
+        value = round(money_value(price, "Цена продажи"))
+        with self.db.tx():
+            for pid in ids:
+                self.db.run("UPDATE products SET price=? WHERE id=?", value, self.product(pid)["id"])
+        return value
+
+    def set_comm(self, user: dict, ids: list, pct) -> float:
+        """The Uzum commission of a category in percent, typed by the owner; empty = taken from the sales."""
+        need(user, 3)
+        value = round(money_value(pct, "Комиссия"), 2)
+        if value > 100:
+            raise SkladError("Комиссия не может быть больше 100%")
+        with self.db.tx():
+            for pid in ids:
+                self.db.run("UPDATE products SET comm_pct=? WHERE id=?", value, self.product(pid)["id"])
+        return value
+
     def set_photo(self, user: dict, pid: int, name: str) -> str:
         need(user, 2)
         old = self.product(pid)["photo"]
@@ -505,6 +525,17 @@ class Sklad(Boxes):
             "SELECT product_id, SUM(fbo) fbo, SUM(fbs) fbs, MAX(fbs_on) fbs_on, MAX(dbs_on) dbs_on, SUM(sold30) sold "
             "FROM uzum_skus GROUP BY product_id")}
 
+        # what the pieces sold in 30 days really earned: by product, by Uzum card and by category (for goods never sold)
+        sums = ("SUM(price30*sold30) pw, SUM(comm30*sold30) cw, SUM(log30*sold30) lw, "
+                "SUM(CASE WHEN price30>0 THEN sold30 ELSE 0 END) sw")
+        econ = {r["product_id"]: r for r in self.db.q(f"SELECT product_id, {sums} FROM uzum_skus WHERE sold30>0 GROUP BY product_id")}
+        card_econ = {(r["shop_id"], r["uz_product"]): r for r in self.db.q(
+            f"SELECT shop_id, uz_product, {sums} FROM uzum_skus WHERE sold30>0 AND uz_product IS NOT NULL GROUP BY shop_id, uz_product")}
+        cat_econ = {r["category"]: r for r in self.db.q(
+            "SELECT p.category, " + sums.replace("price30", "u.price30").replace("comm30", "u.comm30").replace("log30", "u.log30")
+            .replace("sold30", "u.sold30") + " FROM uzum_skus u JOIN products p ON p.id=u.product_id "
+            "WHERE u.sold30>0 AND p.category<>'' GROUP BY p.category")}
+
         cards: dict[int, dict] = {}
         for r in self.db.q("SELECT product_id, shop_id, uz_product, uz_title, variant, uz_title_uz, variant_uz, title, uz_sku, sku_title "
                            "FROM uzum_skus "
@@ -556,6 +587,20 @@ class Sklad(Boxes):
             }
             if user["role"] == "owner":
                 row.update(cost=p["cost"], cost_cny=p["cost_cny"], cost_usd=p["cost_usd"])
+                e, c0 = econ.get(pid), cards.get(pid) or {}
+                card_e = card_econ.get((c0.get("shop_id"), c0.get("uz_product"))) if c0.get("uz_product") else None
+                cat_e = cat_econ.get(p["category"]) if p["category"] else None
+                src, use = "", None
+                for name, cand in (("uzum", e), ("card", card_e), ("category", cat_e)):
+                    if cand and cand["sw"] and cand["pw"]:
+                        src, use = name, cand
+                        break
+                priced = next((x for x in (e, card_e) if x and x["sw"] and x["pw"]), None)
+                price_uzum = round(priced["pw"] / priced["sw"]) if priced else 0
+                logistics = round(use["lw"] / use["sw"]) if use and src != "category" else 0
+                row.update(price_own=p["price"], price_uzum=price_uzum, price=p["price"] or price_uzum,
+                           comm_manual=p["comm_pct"] or 0, comm_auto=round(use["cw"] * 100 / use["pw"], 1) if use else 0,
+                           comm_src=src, logi=logistics)
             rows.append(row)
         return rows
 

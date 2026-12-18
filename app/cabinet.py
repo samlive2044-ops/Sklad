@@ -427,7 +427,11 @@ class SellerCabinet:
     # ---------- the day Uzum hands a return back ----------
     def _return(self, return_id) -> dict:
         db = self.sklad.db
-        row = db.one("SELECT * FROM uzum_returns WHERE id=?", as_int(return_id, "Возврат", 1))
+        try:
+            rid = int(return_id)  # Uzum numbers its returns in billions: as_int would call that too large
+        except (TypeError, ValueError):
+            raise CabinetError("Возврат не найден") from None
+        row = db.one("SELECT * FROM uzum_returns WHERE id=?", rid)
         if not row:
             raise CabinetError("Возврат не найден")
         if row["status"] in ("COMPLETED", "CANCELED", "UTILIZED"):
