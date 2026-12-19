@@ -945,7 +945,6 @@ async function refresh() {
 function go(page) { state.page = page; FX.top(); render(); }
 async function loadMe() {
   state.me = await api("/api/me");
-  if (typeof watermark === "function") watermark();
   // the language chosen in the bot is used when this device has not chosen one yet
   try {
     if (state.me.lang && !localStorage.getItem("sklad-lang")) {

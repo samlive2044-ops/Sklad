@@ -196,8 +196,8 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
                 await reply(message, str(e))
                 return
             CURRENT.set(ctx)
-            await reply(message, f"Здравствуйте! Вы владелец склада «{ctx.name}». Это ваша отдельная база: "
-                        f"другие клиенты её не видят.\n\n{HELP}", reply_markup=keyboard(sklad.user_by_tg(message.from_user.id)))
+            user = sklad.user_by_tg(message.from_user.id)
+            await reply(message, f"Здравствуйте, {user['name']}! Вы подключены к складу.\n\n{HELP}", reply_markup=keyboard(user))
             return
         if tenants and arg.startswith("inv_") and tenants.by_code(arg[4:]):
             CURRENT.set(tenants.by_code(arg[4:]))

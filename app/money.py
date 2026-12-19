@@ -205,9 +205,9 @@ class Money:
         need(user, 2)
         shops = self.db.q(
             "SELECT account, shop, COUNT(*) skus, COALESCE(SUM(fbo),0) fbo, COALESCE(SUM(fbs),0) fbs, SUM(sold30) sold, "
-            "COALESCE(SUM(sold60),0) sold60, COALESCE(SUM(sold_all),0) sold_all, "
+            "COALESCE(SUM(MAX(COALESCE(sold60,0), COALESCE(sold30,0))),0) sold60, COALESCE(SUM(MAX(COALESCE(sold_all,0), COALESCE(sold60,0), COALESCE(sold30,0))),0) sold_all, "
             "SUM(CASE WHEN fbo+fbs<=0 THEN 1 ELSE 0 END) empty FROM uzum_skus GROUP BY account, shop ORDER BY account, shop")
-        top = self.db.q("SELECT title, account, shop, image, sold30 sold, sold60, sold_all, fbo, fbs FROM uzum_skus "
+        top = self.db.q("SELECT title, account, shop, image, sold30 sold, MAX(COALESCE(sold60,0), COALESCE(sold30,0)) sold60, MAX(COALESCE(sold_all,0), COALESCE(sold60,0), COALESCE(sold30,0)) sold_all, fbo, fbs FROM uzum_skus "
                         "WHERE sold30>0 OR sold_all>0 ORDER BY sold30 DESC, sold_all DESC, title LIMIT 300")
         for r in top:
             r["image"] = picture(r["image"])
@@ -227,7 +227,8 @@ class Money:
                 if r else max(u["fbo"] + u["fbs"], 0)
             want = math.ceil(month * days / 30) + (r.get("min_qty", 0) if r else 0)
             rows.append({"title": u["title"], "card": u["uz_title"] or "", "image": picture(u["image"]), "fbo": u["fbo"],
-                         "fbs": u["fbs"], "sold": month, "sold60": u["sold60"] or 0, "sold_all": u["sold_all"] or 0,
+                         "fbs": u["fbs"], "sold": month, "sold60": max(u["sold60"] or 0, month),
+                         "sold_all": max(u["sold_all"] or 0, u["sold60"] or 0, month),
                          "inbound": r.get("inbound", 0) if r else 0, "have": have,
                          "ended": u["fbo"] + u["fbs"] <= 0, "left": int(have * 30 / month) if month else None,
                          "order": max(want - have, 0)})

@@ -609,12 +609,3 @@ function clientAccess(r) {
     r.tg ? h("p", { class: "sub" }, "Клиент открывает ссылку в Telegram и нажимает «Запустить»: бот привязывает его к его складу.") : null,
     h("div", { class: "foot" }, h("button", { class: "btn primary", type: "button", onclick: () => { closeDialog(); render(); } }, "Готово")));
 }
-
-// a faint name over the screen: a photographed or recorded screen can be traced back to the person
-function watermark() {
-  if (!state.me || state.me.admin || document.getElementById("mark")) return;
-  const text = `${state.me.user.name} · ${state.me.client}`;
-  document.body.append(h("div", { id: "mark", "aria-hidden": "true",
-    style: "position:fixed;inset:-20%;pointer-events:none;z-index:9999;opacity:.055;display:flex;flex-wrap:wrap;gap:46px 70px;transform:rotate(-24deg);overflow:hidden;font:600 16px sans-serif;color:#000" },
-    ...Array.from({ length: 160 }, () => h("span", null, text))));
-}

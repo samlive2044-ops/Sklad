@@ -49,7 +49,7 @@ class Forbidden(SkladError):
     pass
 
 
-VERSION = "6.2"  # shown by /start and on the supplies screen: one screenshot says what is deployed
+VERSION = "6.3"  # shown by /start and on the supplies screen: one screenshot says what is deployed
 
 
 # topics of the warehouse group, in the order they are created; the key is the kind of a notification
@@ -532,7 +532,7 @@ class Sklad(Boxes):
             "SELECT product_id, MAX(image) image FROM uzum_skus GROUP BY product_id")}
         uzum = {r["product_id"]: r for r in self.db.q(
             "SELECT product_id, SUM(fbo) fbo, SUM(fbs) fbs, MAX(fbs_on) fbs_on, MAX(dbs_on) dbs_on, SUM(sold30) sold, "
-            "SUM(sold60) sold60, SUM(sold_all) sold_all FROM uzum_skus GROUP BY product_id")}
+            "SUM(MAX(COALESCE(sold60,0), COALESCE(sold30,0))) sold60, SUM(MAX(COALESCE(sold_all,0), COALESCE(sold60,0), COALESCE(sold30,0))) sold_all FROM uzum_skus GROUP BY product_id")}
 
         # what the pieces sold in 30 days really earned: by product, by Uzum card and by category (for goods never sold)
         sums = ("SUM(price30*sold30) pw, SUM(comm30*sold30) cw, SUM(log30*sold30) lw, "
