@@ -635,7 +635,8 @@ def _link_invoice(sklad: Sklad, inv: dict, products: dict) -> int | None:
             continue  # accepted before these goods left us: another delivery
         ours = {r["product_id"]: r["qty"] for r in db.q("SELECT product_id, qty FROM doc_lines WHERE doc_id=?", d["id"])}
         common = set(ours) & set(sent)
-        if not common or len(common) * 2 < len(sent):
+        # most of the invoice is ours, or all of our shipment is in it (a shipment may be a part of a big invoice)
+        if not common or (len(common) * 2 < len(sent) and common != set(ours)):
             continue
         covered: dict = {}
         for other in db.q("SELECT items FROM uzum_invoices WHERE doc_id=?", d["id"]):

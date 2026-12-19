@@ -183,6 +183,15 @@ class Boxes:
                 self._put(box["id"], pid, qty - was, None, user)
             return self.box(user, box["id"])
 
+    def box_note(self, doc_id: int) -> str:
+        """«Из коробок: №3 (A-1) 40 шт, №5 20 шт (коробок: 2)»: the boxes a shipment took its goods from."""
+        rows = self.db.q("SELECT b.id, b.place, -SUM(m.qty) n FROM box_moves m JOIN boxes b ON b.id=m.box_id "
+                         "WHERE m.doc_id=? GROUP BY b.id HAVING SUM(m.qty)<0 ORDER BY b.id", doc_id)
+        if not rows:
+            return ""
+        shown = ", ".join(f"№{r['id']}" + (f" ({r['place']})" if r["place"] else "") + f" {r['n']} шт" for r in rows[:8])
+        return f"Из коробок: {shown} (коробок: {len(rows)})"
+
     def pick(self, user: dict, doc_id) -> dict:
         """Which boxes to take for a planned shipment, or which ones were taken."""
         core.need(user, 1)

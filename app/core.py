@@ -49,7 +49,7 @@ class Forbidden(SkladError):
     pass
 
 
-VERSION = "6.3"  # shown by /start and on the supplies screen: one screenshot says what is deployed
+VERSION = "6.5"  # shown by /start and on the supplies screen: one screenshot says what is deployed
 
 
 # topics of the warehouse group, in the order they are created; the key is the kind of a notification
@@ -799,6 +799,9 @@ class Sklad(Boxes):
                 return self.act(user, doc_id, "approve", {})
             if kind == "ship" and data.get("sent"):  # handed over: written off now, no buttons to press
                 self.act(user, doc_id, "send", {})
+                note = self.box_note(doc_id)  # the comment says which boxes the goods were taken from
+                if note:
+                    self.db.run("UPDATE docs SET comment=? WHERE id=?", (comment + " · " if comment else "") + note, doc_id)
                 if channel != "uzum":  # Uzum ones wait until the warehouse accepts the invoice
                     self.db.run("UPDATE docs SET status='done' WHERE id=?", doc_id)
                 return self.doc(doc_id)

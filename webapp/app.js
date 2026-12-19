@@ -536,7 +536,7 @@ function newDoc(choice) {
   const list = h("div");
   const grid = h("div", { class: "cards chooser" });
   const shop = select([["", "Все магазины"], ...shopNames().map((s) => [s, s])], state.shop, () => { shown = 30; opened = null; drawGrid(); });
-  const search = h("input", { type: "search", placeholder: "Название, артикул, штрихкод", "aria-label": "Найти товар" });
+  const search = h("input", { type: "search", placeholder: "Название, артикул, штрихкод или магазин", "aria-label": "Найти товар" });
   const host = h("div");
   const taking = ["ship", "transfer", "writeoff"].includes(kind); // only what we have can be taken
 
@@ -641,17 +641,35 @@ const ACTIONS = { send: { supply: "Выехала", ship: "Отправить", 
   receive: { supply: "Принять товар", transfer: "Принять" }, approve: { writeoff: "Подтвердить", count: "Подтвердить" }, cancel: {} };
 const COLORS = { planned: "amber", transit: "blue", sent: "blue", pending: "amber", done: "green", received: "green", canceled: "" };
 
+// one plain sentence: what the person who got this task has to do now
+function taskHint(d) {
+  const uzum = d.channel === "uzum";
+  if (d.type === "ship" && d.status === "planned")
+    return "Что делать: соберите товар по списку, в «Коробки» отметьте, из каких коробок взяли, и нажмите «Отправить». Со склада спишется.";
+  if (d.type === "ship" && d.status === "sent")
+    return uzum ? "Что делать: товар уже списан с вашего склада. Отвезите его на склад Uzum. Больше ничего нажимать не нужно: когда Uzum примет, задание закроется само. «Закрыть вручную» нажимайте, только если Uzum уже принял, а задание осталось."
+      : "Что делать: товар уже списан. Передайте его получателю и нажмите «Закрыть вручную».";
+  if (d.type === "supply" && d.status === "planned") return "Что делать: ждите товар. Когда машина выехала, нажмите «Выехала». Когда привезли, нажмите «Принять товар».";
+  if (d.type === "supply" && d.status === "transit") return "Что делать: когда товар привезли, нажмите «Принять товар» и впишите, сколько пришло и сколько брака.";
+  if (d.type === "transfer" && d.status === "planned") return "Что делать: соберите товар и нажмите «Отправить». На другом складе его примут кнопкой «Принять».";
+  if (d.type === "transfer" && d.status === "sent") return "Что делать: ждите, пока на другом складе нажмут «Принять».";
+  if (["writeoff", "count"].includes(d.type) && d.status === "pending") return "Что делать: ничего. Владелец проверит и подтвердит, после этого остаток изменится.";
+  return "";
+}
+
 function docCard(d) {
   // a shipment to Uzum waits for the warehouse there: orange until the invoice is accepted
   const uzumWait = d.type === "ship" && d.channel === "uzum" && d.status === "sent";
   const invoices = d.invoices || [];
   const status = !uzumWait ? state.me.statuses[d.status]
-    : invoices.some((i) => i.accepted > 0) ? "Uzum принимает" : "Ждёт приёмки Uzum";
+    : invoices.some((i) => i.accepted > 0) ? "Uzum принимает" : "Отправлено в Uzum";
   const late = d.type === "supply" && d.eta && d.eta < state.me.today && ["planned", "transit"].includes(d.status);
   return h("div", { class: "card" },
     h("div", { class: "head" }, h("b", null, `${state.me.types[d.type]} №${d.id}`),
       h("div", null, late ? h("span", { class: "tag red" }, "опаздывает") : null, " ",
         h("span", { class: "tag " + (uzumWait ? "amber" : COLORS[d.status]) }, status))),
+    taskHint(d) && d.status !== "done" && d.status !== "received" && d.status !== "canceled"
+      ? h("p", { class: "sub", style: "background:#f1f5f9;border-radius:10px;padding:8px 10px;margin:8px 0" }, taskHint(d)) : null,
     h("span", { class: "sub" }, [d.warehouse + (d.to_warehouse ? " → " + d.to_warehouse : ""), state.me.channels[d.channel], d.party,
       d.eta && "ждём " + d.eta, `${d.author || ""} ${when(d.created_at)}`, d.comment].filter(Boolean).join(" · ")),
     h("ul", null, d.lines.map((l) => h("li", null, l.name + " — " + num(l.qty) + " шт" +
