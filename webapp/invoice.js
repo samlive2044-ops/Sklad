@@ -49,7 +49,7 @@ function supplyCard(i, redraw) {
       i.state === "waiting" ? h("button", { class: "btn", type: "button", onclick: () => dateForm(i, redraw) }, "🕒 Изменить дату") : null,
       i.state !== "canceled" ? h("button", { class: "btn", type: "button", onclick: () => download("act", i.id) }, "📄 Акт отправки") : null,
       !i.doc_id && i.state !== "canceled" ? h("button", { class: "btn primary", type: "button", onclick: () => writeOffForm(i) }, "📤 Списать со склада") : null,
-      i.state === "waiting" && atLeast("senior") ? h("button", { class: "btn danger", type: "button", onclick: () => cancelForm(i, redraw) }, "✖ Отменить накладную") : null));
+      i.state === "waiting" && atLeast("owner") ? h("button", { class: "btn danger", type: "button", onclick: () => cancelForm(i, redraw) }, "✖ Отменить накладную") : null));
 }
 
 // an empty list must explain itself: one screenshot of this block is enough to find the reason

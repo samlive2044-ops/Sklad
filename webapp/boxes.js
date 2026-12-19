@@ -1,5 +1,5 @@
 // Boxes on the shelves: where the goods stand, which box to open first, stickers.
-const boxView = { q: "" };
+const boxView = { q: "", sel: new Set() };
 
 const boxLine = (i) => h("li", null, `${i.name} — ${num(i.qty)} шт`);
 const placeTag = (place) => h("span", { class: "tag " + (place ? "green" : "amber") }, place || "без полки");
@@ -18,7 +18,19 @@ async function boxesPage() {
     const boxes = data.boxes.filter((b) => has([b.id, b.place, ...b.items.map((i) => i.name)]));
     const loose = data.loose.filter((i) => has([i.name]));
     const places = [...new Set(boxes.map((b) => b.place))];
+    for (const id of [...boxView.sel]) if (!data.boxes.some((b) => b.id === id)) boxView.sel.delete(id);
+    const manyBar = atLeast("senior") && boxes.length ? h("div", { class: "card actions" },
+      h("b", null, `${tr("Выбрано коробок")}: ${boxView.sel.size}`),
+      h("button", { class: "btn", type: "button", onclick: () => { boxes.forEach((b) => boxView.sel.add(b.id)); draw(); } }, "Выбрать все на экране"),
+      boxView.sel.size ? h("button", { class: "btn", type: "button", onclick: () => { boxView.sel.clear(); draw(); } }, "Снять выбор") : null,
+      boxView.sel.size ? h("button", { class: "btn danger", type: "button", onclick: () => disbandDialog([...boxView.sel]) },
+        "Расформировать выбранные") : null) : null;
     list.replaceChildren(...[
+      manyBar,
+      h("div", { class: "card" }, h("b", null, "Как работают коробки"),
+        h("p", { class: "sub" }, "Коробка — это номер на настоящей коробке: по нему видно, где лежит товар и какую открыть первой. Остаток на складе от коробок не меняется."),
+        h("p", { class: "sub" }, "Сделали по ошибке? Откройте коробку и нажмите «Расформировать»: товар вернётся в «Без коробки», остаток не изменится."),
+        h("p", { class: "sub" }, "Чтобы убрать с коробкой и сам товар со склада, сделайте «Пересчёт» или «Списание».")),
       loose.length ? h("div", { class: "card" }, h("b", null, `Без коробки: ${loose.length}`),
         h("p", { class: "sub" }, "Этот товар есть на складе, но ещё не записано, в какой коробке он лежит."),
         ...loose.slice(0, 100).map((i) => h("div", { class: "line pair" },
@@ -26,8 +38,12 @@ async function boxesPage() {
           h("button", { class: "btn primary", type: "button", onclick: () => packForm(i, wid) }, "Разложить")))) : null,
       ...places.flatMap((place) => [h("h2", null, place || "Без полки"),
         h("div", { class: "boxgrid" }, ...boxes.filter((b) => b.place === place).slice(0, 200).map((b) =>
-          h("button", { class: "card boxcard", type: "button", onclick: () => boxDialog(b.id) },
-            h("strong", null, "№ " + b.id), h("ul", null, b.items.map(boxLine)))))]),
+          h("div", { style: "position:relative" },
+            atLeast("senior") ? h("input", { type: "checkbox", checked: boxView.sel.has(b.id), "aria-label": "Выбрать коробку " + b.id,
+              style: "position:absolute;top:10px;right:10px;width:22px;height:22px;z-index:2",
+              onchange: (e) => { if (e.target.checked) boxView.sel.add(b.id); else boxView.sel.delete(b.id); draw(); } }) : null,
+            h("button", { class: "card boxcard", type: "button", onclick: () => boxDialog(b.id) },
+              h("strong", null, "№ " + b.id), h("ul", null, b.items.map(boxLine))))))]),
       !loose.length && !boxes.length ? h("div", { class: "card empty" },
         q ? "Ничего не найдено." : "Коробок пока нет. Сначала внесите товар на склад, потом разложите его по коробкам.") : null,
     ].filter(Boolean));
@@ -43,6 +59,25 @@ async function boxesPage() {
       h("button", { class: "btn primary", type: "button",
         onclick: () => scan(host, scanned, { title: "Наведите на QR полки или штрихкод товара", square: true }) }, "📷 Сканировать")),
     host, list];
+}
+
+// taking boxes apart: by default only the labels go, the stock stays; the goods can also be written off (the owner confirms)
+function disbandDialog(ids) {
+  const off = h("input", { type: "checkbox" });
+  const reason = h("input", { maxlength: "200", placeholder: "например, товара нет в наличии" });
+  const why = h("div", { hidden: true }, field("Причина списания", reason));
+  off.addEventListener("change", () => { why.hidden = !off.checked; });
+  openDialog(ids.length > 1 ? `${tr("Расформировать коробок")}: ${ids.length}` : tr("Расформировать коробку"),
+    h("p", null, "Товар вернётся в «Без коробки». Остаток на складе не изменится."),
+    h("label", { class: "check" }, off, " Ещё и списать этот товар со склада"),
+    h("p", { class: "sub" }, "Для этого создаётся «Списание». Остаток уменьшится, только когда владелец подтвердит его в «Заданиях»."),
+    why,
+    submit("Расформировать", async () => {
+      const r = await api("/api/box/disband", { ids, writeoff: off.checked, reason: reason.value });
+      boxView.sel.clear(); closeDialog();
+      toast(r.writeoffs.length ? `${tr("Расформировано коробок")}: ${r.boxes}. ${tr("Списание ждёт подтверждения в «Заданиях»")}` : `${tr("Расформировано коробок")}: ${r.boxes}`);
+      refresh();
+    }));
 }
 
 function scanned(code) {
@@ -109,6 +144,8 @@ async function boxDialog(id) {
       await api("/api/box/place", { id: box.id, place: place.value });
       closeDialog(); toast("Коробка переставлена"); refresh();
     }),
+    atLeast("senior") ? h("button", { class: "btn danger", type: "button", onclick: () => disbandDialog([box.id]) },
+      "Расформировать коробку") : null,
     printRow([boxLabel(box.id, box.items.map((i) => i.name).join(", "),
       box.items.reduce((sum, i) => sum + i.qty, 0), box.received)]));
 }
@@ -135,7 +172,7 @@ const dims = (size) => `width:${size.w}mm;height:${size.cols ? size.h : size.h -
 function numberSticker(item, size) {
   const unit = Math.min(size.w, size.h * 1.5); // the text is measured by the sticker
   return h("div", { class: "sticker numbersticker", style: `--u:${unit};${dims(size)}` },
-    h("small", null, "наш склад · omborimiz"), h("b", null, item.big), h("span", null, item.name), h("i", null, item.info));
+    h("small", null, "коробка · quti"), h("b", null, item.big), h("span", null, item.name), h("i", null, item.info));
 }
 function shelfSticker(item, size) {
   const k = Math.min(size.w / 43, size.h / 25);
@@ -189,7 +226,7 @@ function shelfForm() {
       const all = [];
       for (let s = 1; s <= Math.min(Number(sections.value) || 1, 30); s++)
         for (let l = 1; l <= Math.min(Number(levels.value) || 1, 10); l++)
-          all.push({ code: `S:${letter}-${s}-${l}`, big: `${letter}-${s}-${l}`, small: "полка" });
+          all.push({ code: `S:${letter}-${s}-${l}`, big: `${letter}-${s}-${l}`, small: "полка · tokcha" });
       await printShelves(all);
     }));
 }

@@ -745,7 +745,10 @@ async function returnDateForm(r) {
     const { slots } = await request("/api/cabinet/return-dates?id=" + r.id);
     slot.replaceChildren(...(slots.length ? slots.map((s) => h("option", { value: s.from }, `${s.date} ${s.time}`))
       : [h("option", { value: "" }, "Свободных дат нет")]));
-  } catch (e) { slot.replaceChildren(h("option", { value: "" }, "Даты не загрузились")); toast(e.message); }
+  } catch (e) {
+    slot.replaceChildren(h("option", { value: "" }, "Даты не загрузились")); toast(e.message);
+    slot.parentElement?.append(h("p", { class: "error" }, e.message));
+  }
 }
 
 function returnCard(r, tab) {
@@ -818,6 +821,7 @@ async function morePage() {
     h("button", { class: "btn", type: "button", onclick: () => go("labels") }, "Этикетки"),
     atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => download("backup") }, "Скачать копию базы") : null)));
   if (atLeast("owner")) blocks.push(await cabinetsBlock());
+  if (state.me.admin) blocks.push(await clientsBlock());
   blocks.push(h("div", { class: "card" }, h("b", null, "Excel"), h("div", { class: "actions" },
     h("button", { class: "btn", type: "button", onclick: () => download("stock") }, "Скачать остатки"),
     atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => download("template") }, "Шаблон для загрузки") : null,
@@ -941,6 +945,7 @@ async function refresh() {
 function go(page) { state.page = page; FX.top(); render(); }
 async function loadMe() {
   state.me = await api("/api/me");
+  if (typeof watermark === "function") watermark();
   // the language chosen in the bot is used when this device has not chosen one yet
   try {
     if (state.me.lang && !localStorage.getItem("sklad-lang")) {
@@ -953,7 +958,8 @@ function gate(message) {
   $("#nav").hidden = true;
   $("#main").style.margin = "0 auto";
   $("#main").replaceChildren(h("div", { class: "gate" }, h("h1", null, "Склад"), h("p", null, message),
-    h("p", { class: "sub" }, "С телефона: кнопка «Открыть склад» в боте. С компьютера: нажмите в боте «Ссылка на сайт», он пришлёт вашу постоянную ссылку.")));
+    h("p", { class: "sub" }, "С телефона: кнопка «Открыть склад» в боте. С компьютера: нажмите в боте «Ссылка на сайт», он пришлёт вашу постоянную ссылку."),
+    h("p", null, h("a", { href: "/signin" }, "Войти по логину и паролю"))));
 }
 
 // Other people work at the same time: update quietly, but never under someone's fingers.

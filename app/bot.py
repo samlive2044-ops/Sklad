@@ -18,6 +18,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButto
 from . import excel
 from .core import STATUS_NAMES, TOPICS, TZ, Sklad, SkladError, today
 from .i18n import tr
+from .tenants import CURRENT
 from .uzum import date_passed, invoice_state
 
 log = logging.getLogger("bot")
@@ -142,11 +143,23 @@ def invoice_text(sklad: Sklad, account: str, shop_id: int, lang: str = "ru", sho
 
 
 def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, data_dir=None, uzum=None,
-              version: str = ""):
+              version: str = "", tenants=None):
     bot = Bot(token)
     dp = Dispatcher()
     router = Router()
     dp.include_router(router)
+
+    if tenants:  # one bot for all clients: every message opens the database of the person who wrote it
+        async def pick(handler, event, data):
+            who = getattr(event, "from_user", None)
+            mark = CURRENT.set(tenants.find_by_tg(who.id if who else None) or tenants.main)
+            try:
+                return await handler(event, data)
+            finally:
+                CURRENT.reset(mark)
+
+        router.message.outer_middleware(pick)
+        router.callback_query.outer_middleware(pick)
 
     def lang_of(message: Message) -> str:
         user = sklad.user_by_tg(message.from_user.id) if message.from_user else None
@@ -159,7 +172,7 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
     def member(message: Message) -> dict | None:
         if not message.from_user:
             return None
-        if owner_id and message.from_user.id == owner_id:
+        if owner_id and message.from_user.id == owner_id and (not tenants or CURRENT.get() is tenants.main):
             return sklad.ensure_owner(owner_id)
         return sklad.user_by_tg(message.from_user.id)
 
@@ -176,6 +189,18 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
     @router.message(CommandStart(), F.chat.type == "private")
     async def start(message: Message, command: CommandObject):
         arg = command.args or ""
+        if tenants and arg.startswith("own_"):  # the owner of a client binds his Telegram with the code he was given
+            try:
+                ctx = tenants.claim_owner(arg[4:], message.from_user.id)
+            except SkladError as e:
+                await reply(message, str(e))
+                return
+            CURRENT.set(ctx)
+            await reply(message, f"Здравствуйте! Вы владелец склада «{ctx.name}». Это ваша отдельная база: "
+                        f"другие клиенты её не видят.\n\n{HELP}", reply_markup=keyboard(sklad.user_by_tg(message.from_user.id)))
+            return
+        if tenants and arg.startswith("inv_") and tenants.by_code(arg[4:]):
+            CURRENT.set(tenants.by_code(arg[4:]))
         if arg.startswith("inv_"):
             try:
                 user = sklad.accept_invite(arg[4:], message.from_user.id)
@@ -656,6 +681,7 @@ async def background(bot: Bot | None, sklad: Sklad, owner_id: int | None, data_d
     while True:
         now = datetime.now(TZ)
         day = now.strftime("%Y-%m-%d")
+        oid = owner_id() if callable(owner_id) else owner_id  # a client's owner may bind his Telegram later
 
         async def daily():
             if sklad.db.setting("backup_day") != day:
@@ -670,18 +696,18 @@ async def background(bot: Bot | None, sklad: Sklad, owner_id: int | None, data_d
 
         async def messages():
             if bot:
-                await send_outbox(bot, sklad, owner_id)
+                await send_outbox(bot, sklad, oid)
                 await send_acts(bot, sklad, cabinet)
 
         async def weekly():
             if bot:
                 sent = int(sklad.db.setting("backup_sent", "0"))
-                if send_backup and owner_id and now.timestamp() - sent > 7 * 86400 and now.hour >= summary_hour:
+                if send_backup and oid and now.timestamp() - sent > 7 * 86400 and now.hour >= summary_hour:
                     copy = sklad.db.export(data_dir / "backups")
                     content = copy.read_bytes()
                     copy.unlink()  # the temporary copy made above
                     sklad.db.set_setting("backup_sent", int(now.timestamp()))  # once a week even if it fails
-                    await bot.send_document(owner_id, BufferedInputFile(content, copy.name),
+                    await bot.send_document(oid, BufferedInputFile(content, copy.name),
                                             caption="Еженедельная копия базы склада. Храните её у себя.")
 
         for job in (daily, summary, messages, weekly):

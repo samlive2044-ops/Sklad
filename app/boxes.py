@@ -133,6 +133,41 @@ class Boxes:
             self.db.run("UPDATE boxes SET place=? WHERE id=?", place_code(place), box["id"])
             return self.box(user, box["id"])
 
+    def disband_box(self, user: dict, box_id) -> dict:
+        """Cancels a box: its goods go back to «без коробки». Stock on the books does not change."""
+        core.need(user, 2)
+        with self.db.tx():
+            box = self.box(user, box_id)
+            for i in box["items"]:
+                self._put(box["id"], i["product_id"], -i["qty"], None, user)
+            return {"id": box["id"], "freed": sum(i["qty"] for i in box["items"])}
+
+    def disband_many(self, user: dict, ids, writeoff: bool = False, reason: str = "") -> dict:
+        """Several boxes at once (the tick marks of the screen). All or none: a wrong number cancels the whole.
+        With writeoff the goods are also written off the stock: a normal «Списание» is made and waits for the owner,
+        so the stock changes only after it is confirmed."""
+        core.need(user, 2)
+        ids = list(dict.fromkeys(ids or []))[:500]
+        if not ids:
+            raise core.SkladError("Не выбрано ни одной коробки")
+        docs, freed = [], 0
+        with self.db.tx():
+            totals: dict[int, dict[int, int]] = {}  # warehouse -> product -> pieces
+            for i in ids:
+                box = self.box(user, i)
+                for item in box["items"]:
+                    per = totals.setdefault(box["warehouse_id"], {})
+                    per[item["product_id"]] = per.get(item["product_id"], 0) + item["qty"]
+                freed += self.disband_box(user, i)["freed"]
+            if writeoff:
+                why = core.clean(reason, 300) or "Товара в коробках нет в наличии"
+                comment = f"Расформированы коробки №{', '.join(map(str, ids[:20]))}: {why}"
+                for wid, per in totals.items():
+                    if per:
+                        docs.append(self.create_doc(user, {"type": "writeoff", "warehouse_id": wid, "comment": comment,
+                                                           "lines": [{"product_id": p, "qty": q} for p, q in per.items()]})["id"])
+        return {"boxes": len(ids), "freed": freed, "writeoffs": docs}
+
     def set_box_item(self, user: dict, box_id, pid, qty) -> dict:
         """Corrects what is written for a box (or adds a second product to it). Stock is not changed."""
         core.need(user, 2)

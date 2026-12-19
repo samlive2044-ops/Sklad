@@ -74,21 +74,25 @@ async def run():
     from app.uzum import UzumSync, parse_accounts
     from app.web import build_app
     from app.cabinet import SellerCabinet, parse_cabinets
+    from app.money import Money
+    from app.tenants import MAIN, Ctx, Live, Tenants
 
     if not public_url:
         log.warning("У сайта нет адреса: Railway -> Settings -> Networking -> Generate Domain, затем Deploy")
     uzum = UzumSync(sklad, parse_accounts(os.getenv("UZUM_ACCOUNTS", "")))
     cabinet = SellerCabinet(sklad, parse_cabinets(os.getenv("UZUM_CABINETS", "")))
     log.info("Кабинеты Uzum для создания поставок: %d", len(cabinet.accounts))
+    # every client has his own database; the main one is the one that existed before clients appeared
+    tenants = Tenants(Ctx(MAIN, "Основной склад", data_dir, sklad, Money(sklad), uzum, cabinet), data_dir)
     bot = dp = None
     bot_name = ""
     if token:
-        bot, dp = build_bot(sklad, token, public_url, owner_id, data_dir, uzum, VERSION)
+        bot, dp = build_bot(Live("sklad"), token, public_url, owner_id, data_dir, Live("uzum"), VERSION, tenants)
         bot_name = (await bot.get_me()).username
     else:
         log.warning("BOT_TOKEN не задан: работает только сайт, без уведомлений в Telegram")
 
-    runner = web.AppRunner(build_app(sklad, token, public_url, bot_name, uzum, data_dir, cabinet), access_log=None)
+    runner = web.AppRunner(build_app(tenants, token, public_url, bot_name, None, data_dir, None), access_log=None)
     await runner.setup()
     await web.TCPSite(runner, host, port).start()
     log.info("Сайт: %s", public_url)
@@ -97,9 +101,18 @@ async def run():
         print(f"\nВход владельца (одноразовая ссылка, 10 минут):\n{link}\n", flush=True)
         webbrowser.open(link)
 
-    job = asyncio.create_task(background(bot, sklad, owner_id, data_dir, number("SUMMARY_HOUR", "9"),
-                                     os.getenv("BACKUP_TO_TELEGRAM", "1") != "0", cabinet))
-    market = asyncio.create_task(uzum.forever(number("UZUM_SYNC_MINUTES", "30")))
+    hour, minutes, backup = number("SUMMARY_HOUR", "9"), number("UZUM_SYNC_MINUTES", "30"), os.getenv("BACKUP_TO_TELEGRAM", "1") != "0"
+
+    def start(ctx):
+        """Background work of one client: notifications, backups, and the sync with his Uzum cabinets."""
+        who = owner_id if ctx.slug == MAIN else ctx.owner_tg
+        ctx.tasks += [asyncio.create_task(background(bot, ctx.sklad, who, ctx.home, hour, backup, ctx.cabinet)),
+                      asyncio.create_task(ctx.uzum.forever(minutes))]
+
+    tenants.on_new = start
+    for ctx in tenants.active():
+        start(ctx)
+    log.info("Клиентов в сервисе: %d", len(tenants.active()))
     try:
         if dp:
             await set_menu_button(bot, public_url)
@@ -109,8 +122,9 @@ async def run():
         else:
             await asyncio.Event().wait()
     finally:
-        job.cancel()
-        market.cancel()
+        for ctx in tenants.active():
+            for task in ctx.tasks:
+                task.cancel()
         await runner.cleanup()
 
 

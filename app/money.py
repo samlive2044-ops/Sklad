@@ -205,13 +205,34 @@ class Money:
         need(user, 2)
         shops = self.db.q(
             "SELECT account, shop, COUNT(*) skus, COALESCE(SUM(fbo),0) fbo, COALESCE(SUM(fbs),0) fbs, SUM(sold30) sold, "
+            "COALESCE(SUM(sold60),0) sold60, COALESCE(SUM(sold_all),0) sold_all, "
             "SUM(CASE WHEN fbo+fbs<=0 THEN 1 ELSE 0 END) empty FROM uzum_skus GROUP BY account, shop ORDER BY account, shop")
-        top = self.db.q("SELECT title, account, shop, image, sold30 sold, fbo, fbs FROM uzum_skus WHERE sold30>0 "
-                        "ORDER BY sold30 DESC, title LIMIT 100")
+        top = self.db.q("SELECT title, account, shop, image, sold30 sold, sold60, sold_all, fbo, fbs FROM uzum_skus "
+                        "WHERE sold30>0 OR sold_all>0 ORDER BY sold30 DESC, sold_all DESC, title LIMIT 300")
         for r in top:
             r["image"] = picture(r["image"])
-            r["days"] = int(max(r["fbo"] + r["fbs"], 0) * 30 / r["sold"])
+            r["days"] = int(max(r["fbo"] + r["fbs"], 0) * 30 / r["sold"]) if r["sold"] else None
         return {"shops": shops, "top": top, "loaded": any(s["sold"] is not None for s in shops)}
+
+    def shop_list(self, user: dict, account: str, shop: str, days=45) -> dict:
+        """Every SKU of one shop: what ran out, how it sold and how many to order for `days` of stock."""
+        need(user, 2)
+        days = as_int(days, "Дней запаса", 1)
+        stock = {r["id"]: r for r in self.sklad.stock(user)}
+        rows = []
+        for u in self.db.q("SELECT * FROM uzum_skus WHERE account=? AND shop=? ORDER BY title", clean(account, 80), clean(shop, 80)):
+            r = stock.get(u["product_id"]) or {}
+            month = u["sold30"] or 0
+            have = max(r.get("available", 0), r.get("fbs", 0), 0) + r.get("fbo", u["fbo"]) + r.get("inbound", 0) \
+                if r else max(u["fbo"] + u["fbs"], 0)
+            want = math.ceil(month * days / 30) + (r.get("min_qty", 0) if r else 0)
+            rows.append({"title": u["title"], "card": u["uz_title"] or "", "image": picture(u["image"]), "fbo": u["fbo"],
+                         "fbs": u["fbs"], "sold": month, "sold60": u["sold60"] or 0, "sold_all": u["sold_all"] or 0,
+                         "inbound": r.get("inbound", 0) if r else 0, "have": have,
+                         "ended": u["fbo"] + u["fbs"] <= 0, "left": int(have * 30 / month) if month else None,
+                         "order": max(want - have, 0)})
+        rows.sort(key=lambda x: (not x["ended"], -x["order"], x["title"]))
+        return {"days": days, "rows": rows}
 
     def purchase(self, user: dict, days=45) -> dict:
         """What to order: enough for `days` at the speed of the last 30 days, plus the minimum."""
@@ -232,5 +253,38 @@ class Money:
             if want > have:
                 rows.append({"name": r["name"], "article": r["article"], "image": r["image"], "per_month": month,
                              "own": own, "fbo": r["fbo"], "inbound": r["inbound"], "uz": r["uz"],
-                             "have": have, "order": want - have})
+                             "have": have, "order": want - have, "card": r.get("card") or "",
+                             "sold60": r.get("sold60", 0), "sold_all": r.get("sold_all", 0),
+                             "left": int(have * 30 / month) if month else None})
         return {"days": days, "rows": sorted(rows, key=lambda r: -r["order"])}
+
+    def early_warning(self, days=None) -> int:
+        """Tells the group BEFORE the goods run out: the stock lasts less than `days` and the next lot is not on its way.
+        The same card is told again after a week, or at once when it becomes urgent (14 days or less)."""
+        days = as_int(days or self.db.setting("warn_days") or 45, "Дней запаса", 1)
+        boss = {"id": None, "role": "owner", "active": 1, "name": "система", "warehouses": []}
+        lines, marks = [], {}
+        for r in self.purchase(boss, days)["rows"]:
+            if not r["per_month"] or r["left"] is None or r["left"] > days:
+                continue
+            level = "urgent" if r["left"] <= 14 else "soon"
+            key = f"early:{r['name']}"
+            last = (self.db.setting(key) or "|0").split("|")
+            if last[0] == level and now() - int(last[1] or 0) < 7 * 86400:
+                continue
+            marks[key] = f"{level}|{now()}"
+            lines.append((r["left"], f"{'🔴' if level == 'urgent' else '🟡'} {r['name']}"
+                          + (f" · {r['card']}" if r["card"] else "") + "\n"
+                          f"   продано: 30 дн {r['per_month']}" + (f" · 60 дн {r['sold60']}" if r["sold60"] else "")
+                          + (f" · всего {r['sold_all']}" if r["sold_all"] else "") + "\n"
+                          f"   есть {r['have']} (у вас {r['own']}, Uzum {r['fbo']}, едет {r['inbound']})"
+                          f" · хватит на {r['left']} дн · заказать {r['order']} шт"))
+        if not lines:
+            return 0
+        lines.sort(key=lambda x: x[0])
+        more = f"\n…и ещё {len(lines) - 20}" if len(lines) > 20 else ""
+        self.sklad.notify(f"⏳ Пора заказывать: {len(lines)}\nЗапас считается на {days} дн по продажам за 30 дней\n\n"
+                          + "\n".join(text for _, text in lines[:20]) + more, "stock")
+        for key, value in marks.items():
+            self.db.set_setting(key, value)
+        return len(lines)

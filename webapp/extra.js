@@ -164,12 +164,35 @@ function cabinetForm() {
 // ---------------------------------------------------------------- reports
 const REPORTS = { uzum: "Продажи Uzum", purchase: "Что заказать", movement: "Мой склад: приход и расход", profit: "Прибыль не с Uzum" };
 const ABOUT = {
-  uzum: "Что лежит на Uzum и что продалось за последние 30 дней, по вашим магазинам.",
+  uzum: "Что лежит на Uzum и сколько продалось за 30 дней, за 60 дней и за всё время, по вашим магазинам. «За всё время» Uzum считает сам.",
   purchase: "Какие товары кончатся раньше, чем через указанное число дней, и сколько штук заказать. Считается по продажам за 30 дней. «Всего есть» = у вас + на складе Uzum + едет к вам. Числа Uzum берутся из кабинета сами, поэтому они есть, даже если вы ничего не вносили.",
   movement: "Сколько товара пришло на ваш склад и ушло с него. Появится после первых операций «Приход / расход».",
   profit: "Только ваши отгрузки не на Uzum (OLX, клиенты), у которых внесены цены. Прибыль на Uzum смотрите в Uzum-боте.",
 };
 const named = (image, name, note) => h("div", null, thumb(image, name, "thumb"), name, note ? h("span", { class: "sub" }, note) : null);
+// one shop: every position, what ran out first, and how many to order for the chosen number of days
+async function shopDialog(s) {
+  const days = h("input", { type: "number", min: "1", value: state.coverDays || 45, "aria-label": "На сколько дней нужен запас" });
+  const only = h("input", { type: "checkbox", checked: s.empty > 0 });
+  const body = h("div");
+  const draw = async () => {
+    try {
+      const q = new URLSearchParams({ kind: "shop", account: s.account, shop: s.shop, days: days.value || 45 });
+      const r = await api("/api/report?" + q);
+      const rows = r.rows.filter((x) => !only.checked || x.ended || x.order > 0);
+      const order = rows.reduce((sum, x) => sum + x.order, 0);
+      body.replaceChildren(h("p", { class: "sub" }, `${tr("Закончилось")}: ${r.rows.filter((x) => x.ended).length} · ${tr("Заказать всего, шт")}: ${num(order)}`),
+        table(["Товар", "За 30 дней", "За 60 дней", "За всё время", "Есть", "Хватит, дней", "Заказать"],
+          rows.map((x) => [named(x.image, x.title, x.card), x.sold, x.sold60, x.sold_all, x.have, x.ended ? tr("закончился") : x.left, x.order]),
+          "Заказывать нечего: запаса хватает."));
+    } catch (e) { body.replaceChildren(h("div", { class: "error" }, e.message)); }
+  };
+  days.addEventListener("change", draw); only.addEventListener("change", draw);
+  openDialog(s.shop, field("На сколько дней нужен запас", days),
+    h("label", { class: "check" }, only, " Только закончившиеся и те, что нужно заказать"), body);
+  await draw();
+}
+
 async function reportsPage() {
   if (!state.report || (state.report === "profit" && !atLeast("owner"))) state.report = "uzum";
   const kind = state.report, out = h("div");
@@ -187,16 +210,18 @@ async function reportsPage() {
       if (kind === "uzum") out.replaceChildren(...[
         !r.shops.length ? h("div", { class: "card empty" }, "Сначала добавьте кабинет Uzum: «Ещё» → «Кабинеты Uzum».") : null,
         r.shops.length && !r.loaded ? h("div", { class: "card empty" }, "Продажи ещё не загружены. Откройте «Остатки» и нажмите «Обновить из Uzum».") : null,
-        ...r.shops.map((s) => h("div", { class: "card" }, h("b", null, s.shop), h("div", { class: "kpis" },
-          kpiBox("Продано за 30 дней, шт", s.sold), kpiBox("На складе Uzum, шт", s.fbo), kpiBox("FBS/DBS, шт", s.fbs),
+        ...r.shops.map((s) => h("div", { class: "card", style: "cursor:pointer", onclick: () => shopDialog(s) }, h("div", { class: "head" }, h("b", null, s.shop),
+          h("button", { class: "btn", type: "button", onclick: (e) => { e.stopPropagation(); shopDialog(s); } }, "Что закончилось и что заказать")), h("div", { class: "kpis" },
+          kpiBox("Продано за 30 дней, шт", s.sold), kpiBox("Продано за 60 дней, шт", s.sold60), kpiBox("Продано за всё время, шт", s.sold_all),
+          kpiBox("На складе Uzum, шт", s.fbo), kpiBox("FBS/DBS, шт", s.fbs),
           kpiBox("Позиций всего", s.skus), kpiBox("Из них закончились", s.empty, true)))),
         r.top.length ? h("h2", null, "Что лучше всего продаётся") : null,
-        r.top.length ? table(["Товар", "Продано за 30 дней", "Есть на Uzum", "Хватит, дней"],
-          r.top.map((x) => [named(x.image, x.title, x.shop), x.sold, x.fbo + x.fbs, x.days]), "") : null].filter(Boolean));
+        r.top.length ? table(["Товар", "За 30 дней", "За 60 дней", "За всё время", "Есть на Uzum", "Хватит, дней"],
+          r.top.map((x) => [named(x.image, x.title, x.shop), x.sold, x.sold60, x.sold_all, x.fbo + x.fbs, x.days]), "") : null].filter(Boolean));
       else if (kind === "movement") out.replaceChildren(table(["Товар", "Было", "Пришло", "Ушло", "Стало"],
         r.rows.map((x) => [x.name, x.start_qty, x.came, x.left_qty, x.end_qty]), "За этот период на вашем складе ничего не приходило и не уходило."));
-      else if (kind === "purchase") out.replaceChildren(table(["Товар", "Продано за 30 дней", "У вас", "На Uzum", "Едет к вам", "Всего есть", "Заказать"],
-        r.rows.filter((x) => inIp(x.uz)).map((x) => [named(x.image, x.name), x.per_month, x.own, x.fbo, x.inbound, x.have, x.order]),
+      else if (kind === "purchase") out.replaceChildren(table(["Товар", "Продано за 30 дней", "У вас", "На Uzum", "Едет к вам", "Всего есть", "Хватит, дней", "Заказать"],
+        r.rows.filter((x) => inIp(x.uz)).map((x) => [named(x.image, x.name, x.card), x.per_month, x.own, x.fbo, x.inbound, x.have, x.left, x.order]),
         "Заказывать нечего: по продажам за 30 дней запаса хватает."));
       else out.replaceChildren(...[
         h("div", { class: "kpis" }, kpiBox("Выручка", r.revenue), kpiBox("Себестоимость", r.cost),
@@ -274,7 +299,7 @@ async function costPage() {
     const showGain = () => {
       const e = econ(r);
       if (!e.price) return gainLine.replaceChildren(tr("Нет цены продажи: впишите её или дождитесь продаж на Uzum"));
-      const note = { card: "по этой карточке", category: "по категории", manual: "ваша" }[e.src];
+      const note = { card: "по этой карточке", category: "по категории", manual: "ваша", cardapi: "по карточке Uzum, верхняя ставка" }[e.src];
       const bits = [tr(`Цена продажи ${num(e.price)}`), tr(`Комиссия ${e.pct}% = ${num(e.comm)}`) + (note ? " (" + tr(note) + ")" : ""),
         tr(`Логистика ${num(e.logi)}`)];
       if (e.profit === null) bits.push(tr("Нет себестоимости: прибыль не посчитать"));
@@ -470,7 +495,7 @@ async function labelsPage() {
   const draw = () => {
     const q = sticker.q.trim().toLowerCase();
     const rows = items.filter((i) => (!sticker.shop || i.shop === sticker.shop) &&
-      (!q || [i.name, i.name_uz, i.variant, i.variant_uz, i.code, i.barcode].some((v) => v.toLowerCase().includes(q))));
+      (!q || [i.name, i.name_uz, i.variant, i.variant_uz, i.code, i.barcode, i.shop || ""].some((v) => v.toLowerCase().includes(q))));
     list.replaceChildren(...rows.slice(0, 300).map((i) => h("div", { class: "lrow" }, thumb(i.image, i.name, "thumb"),
       h("div", null, pick(i.name, i.name_uz), h("span", { class: "sub" }, [pick(i.variant, i.variant_uz), sticker.shop ? "" : i.shop].filter(Boolean).join(" · "))),
       h("div", { class: "lcode" }, i.barcode || "без штрихкода", h("span", { class: "sub" }, i.code)),
@@ -481,7 +506,7 @@ async function labelsPage() {
       ...(rows.length > 300 ? [h("div", { class: "empty" }, "Показаны первые 300: уточните поиск.")] : []));
   };
   const shop = select([["", "Все магазины"], ...shops.map((s) => [s, s])], sticker.shop, () => { sticker.shop = shop.value; draw(); });
-  const search = h("input", { type: "search", value: sticker.q, placeholder: "Название, SKU или штрихкод", "aria-label": "Найти товар",
+  const search = h("input", { type: "search", value: sticker.q, placeholder: "Название, SKU, штрихкод или магазин", "aria-label": "Найти товар",
     oninput: (e) => { sticker.q = e.target.value; draw(); } });
   const sizes = (sheet) => Object.entries(LABEL_SIZES).filter(([, s]) => Boolean(s.cols) === sheet)
     .map(([key, s]) => h("option", { value: key }, sizeName(s)));
@@ -543,4 +568,53 @@ function fbsForm(p, u) {
       await api("/api/uzum/fbs", { sku_id: u.sku_id, amount: amount.value });
       toast("Изменено в Uzum"); await refresh(); productDialog(p.id);
     }));
+}
+
+// ---------------------------------------------------------------- clients of the service (owner of the main warehouse)
+async function clientsBlock() {
+  const { clients } = await api("/api/clients");
+  const again = () => { closeDialog(); render(); };
+  return h("div", { class: "card" }, h("b", null, "Клиенты сервиса"),
+    h("p", { class: "sub" }, "У каждого клиента своя отдельная база: он не видит ваши данные, а вы не смешиваете их с его данными. Он сам подключает свой кабинет Uzum и сотрудников."),
+    ...clients.map((c) => h("div", { class: "head" },
+      h("span", null, c.name, " ", h("span", { class: "tag" + (c.active && c.linked ? " green" : "") },
+        !c.active ? "отключён" : c.linked ? "Telegram привязан" : "ждёт привязки Telegram"), h("span", { class: "sub" }, ` · ${c.login || tr("ещё не зарегистрировался")}`)),
+      h("span", { class: "actions" },
+        h("button", { class: "btn", type: "button", onclick: async () => {
+          if (!confirm(tr("Дать ссылку для нового пароля? Клиент сам придумает пароль, вы его не увидите."))) return;
+          try { const r = await api("/api/clients/reset", { slug: c.slug }); clientAccess({ link: r.link }); } catch (e) { toast(e.message); }
+        } }, "Сменить пароль"),
+        h("button", { class: "btn", type: "button", onclick: async () => {
+          try { const r = await api("/api/clients/code", { slug: c.slug }); clientAccess({ tg: r.link }); } catch (e) { toast(e.message); }
+        } }, "Код для Telegram"),
+        h("button", { class: "btn" + (c.active ? " danger" : ""), type: "button", onclick: async () => {
+          if (c.active && !confirm(`${tr("Отключить клиента")} ${c.name}?`)) return;
+          try { await api("/api/clients/active", { slug: c.slug, active: !c.active }); render(); } catch (e) { toast(e.message); }
+        } }, c.active ? "Отключить" : "Включить")))),
+    h("button", { class: "btn", type: "button", onclick: () => clientForm(again) }, "Добавить клиента"));
+}
+
+function clientForm(done) {
+  const name = h("input", { maxlength: "60", placeholder: "например, Ахмад" });
+  openDialog("Новый клиент", field("Имя клиента", name),
+    h("p", { class: "sub" }, "Система даст ссылку для регистрации. Клиент сам укажет свою почту и придумает пароль: вы его не увидите. Данные клиента будут в отдельной базе."),
+    submit("Создать", async () => clientAccess(await api("/api/clients", { name: name.value }))));
+}
+
+function clientAccess(r) {
+  const row = (label, value) => value ? h("p", null, h("span", { class: "sub" }, tr(label) + ": "), h("code", { style: "user-select:all;word-break:break-all" }, value)) : null;
+  openDialog("Данные для клиента",
+    row("Ссылка для регистрации", r.link), row("Ссылка для привязки Telegram", r.tg),
+    r.link ? h("p", { class: "sub" }, "Передайте ссылку клиенту. Она одноразовая и живёт 3 дня: он откроет её, укажет почту и придумает пароль. После этого он входит на сайт по почте и паролю.") : null,
+    r.tg ? h("p", { class: "sub" }, "Клиент открывает ссылку в Telegram и нажимает «Запустить»: бот привязывает его к его складу.") : null,
+    h("div", { class: "foot" }, h("button", { class: "btn primary", type: "button", onclick: () => { closeDialog(); render(); } }, "Готово")));
+}
+
+// a faint name over the screen: a photographed or recorded screen can be traced back to the person
+function watermark() {
+  if (!state.me || state.me.admin || document.getElementById("mark")) return;
+  const text = `${state.me.user.name} · ${state.me.client}`;
+  document.body.append(h("div", { id: "mark", "aria-hidden": "true",
+    style: "position:fixed;inset:-20%;pointer-events:none;z-index:9999;opacity:.055;display:flex;flex-wrap:wrap;gap:46px 70px;transform:rotate(-24deg);overflow:hidden;font:600 16px sans-serif;color:#000" },
+    ...Array.from({ length: 160 }, () => h("span", null, text))));
 }

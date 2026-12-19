@@ -463,8 +463,8 @@ class SellerCabinet:
 
     # ---------- cancel ----------
     async def cancel(self, user: dict, invoice_id, return_goods: bool = False, accept_fine: bool = False) -> dict:
-        """The cabinet's «Отменить поставку». It cannot be taken back, so everything is checked first."""
-        need(user, 2)
+        """The cabinet's «Отменить поставку». It cannot be taken back, so everything is checked first. Owner only."""
+        need(user, 3)
         db = self.sklad.db
         async with self.lock:
             row = self._invoice(invoice_id)

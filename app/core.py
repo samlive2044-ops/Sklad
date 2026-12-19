@@ -49,7 +49,7 @@ class Forbidden(SkladError):
     pass
 
 
-VERSION = "5.5"  # shown by /start and on the supplies screen: one screenshot says what is deployed
+VERSION = "6.2"  # shown by /start and on the supplies screen: one screenshot says what is deployed
 
 
 # topics of the warehouse group, in the order they are created; the key is the kind of a notification
@@ -130,6 +130,8 @@ def sku_code(row) -> str:
 
 
 class Sklad(Boxes):
+    slug = ""  # the code of the client whose database this is; empty for the main one
+
     def __init__(self, db: DB):
         self.db = db
 
@@ -157,9 +159,10 @@ class Sklad(Boxes):
         self.db.run("DELETE FROM tokens WHERE expires<?", now())
         self.db.run("INSERT INTO tokens(hash,kind,user_id,expires) VALUES(?,?,?,?)",
                     digest(token), kind, user_id, now() + ttl)
-        return token
+        return f"{self.slug}~{token}" if self.slug else token  # the prefix tells the site whose database to open
 
     def check_token(self, token: str, kind: str, consume: bool = False) -> dict | None:
+        token = (token or "").rsplit("~", 1)[-1]
         with self.db.tx():
             r = self.db.one("SELECT * FROM tokens WHERE hash=? AND kind=? AND expires>?", digest(token or ""), kind, now())
             if not r:
@@ -168,7 +171,7 @@ class Sklad(Boxes):
                 self.db.run("DELETE FROM tokens WHERE hash=?", r["hash"])
             return self.user(r["user_id"])
 
-    def link_key(self, user_id: int) -> str:
+    def _link_sign(self, user_id: int) -> str:
         """The secret part of a person's permanent address. The same until it is reset."""
         with self.db.tx():
             secret = self.db.setting("link_secret")
@@ -179,12 +182,16 @@ class Sklad(Boxes):
         sign = hmac.new(secret.encode(), f"{user_id}:{salt}".encode(), hashlib.sha256).hexdigest()[:40]
         return f"{user_id}.{sign}"
 
+    def link_key(self, user_id: int) -> str:
+        return (f"{self.slug}~" if self.slug else "") + self._link_sign(user_id)
+
     def check_link(self, key: str) -> dict | None:
+        key = (key or "").rsplit("~", 1)[-1]
         head = (key or "").split(".", 1)[0]
         if not (head.isascii() and head.isdigit() and len(head) < 10):
             return None
         user = self.db.one("SELECT * FROM users WHERE id=? AND active=1", int(head))
-        if not user or not hmac.compare_digest(self.link_key(user["id"]).encode(), key.encode()):
+        if not user or not hmac.compare_digest(self._link_sign(user["id"]).encode(), key.encode()):
             return None
         return user
 
@@ -202,9 +209,11 @@ class Sklad(Boxes):
             raise SkladError("Укажите имя и роль сотрудника")
         code = secrets.token_urlsafe(9)
         self.db.run("INSERT INTO invites(code,name,role,expires) VALUES(?,?,?,?)", code, name, role, now() + 2 * 86400)
-        return code
+        return f"{self.slug}_{code}" if self.slug else code  # the bot learns from the prefix which client this is
 
     def accept_invite(self, code: str, tg_id: int) -> dict:
+        if self.slug and code.startswith(self.slug + "_"):
+            code = code[len(self.slug) + 1:]
         with self.db.tx():
             inv = self.db.one("SELECT * FROM invites WHERE code=? AND used=0 AND expires>?", code, now())
             if not inv:
@@ -522,8 +531,8 @@ class Sklad(Boxes):
         images = {r["product_id"]: r["image"] for r in self.db.q(
             "SELECT product_id, MAX(image) image FROM uzum_skus GROUP BY product_id")}
         uzum = {r["product_id"]: r for r in self.db.q(
-            "SELECT product_id, SUM(fbo) fbo, SUM(fbs) fbs, MAX(fbs_on) fbs_on, MAX(dbs_on) dbs_on, SUM(sold30) sold "
-            "FROM uzum_skus GROUP BY product_id")}
+            "SELECT product_id, SUM(fbo) fbo, SUM(fbs) fbs, MAX(fbs_on) fbs_on, MAX(dbs_on) dbs_on, SUM(sold30) sold, "
+            "SUM(sold60) sold60, SUM(sold_all) sold_all FROM uzum_skus GROUP BY product_id")}
 
         # what the pieces sold in 30 days really earned: by product, by Uzum card and by category (for goods never sold)
         sums = ("SUM(price30*sold30) pw, SUM(comm30*sold30) cw, SUM(log30*sold30) lw, "
@@ -532,13 +541,11 @@ class Sklad(Boxes):
         card_econ = {(r["shop_id"], r["uz_product"]): r for r in self.db.q(
             f"SELECT shop_id, uz_product, {sums} FROM uzum_skus WHERE sold30>0 AND uz_product IS NOT NULL GROUP BY shop_id, uz_product")}
         cat_econ = {r["category"]: r for r in self.db.q(
-            "SELECT p.category, " + sums.replace("price30", "u.price30").replace("comm30", "u.comm30").replace("log30", "u.log30")
-            .replace("sold30", "u.sold30") + " FROM uzum_skus u JOIN products p ON p.id=u.product_id "
-            "WHERE u.sold30>0 AND p.category<>'' GROUP BY p.category")}
+            f"SELECT category, {sums} FROM uzum_skus WHERE sold30>0 AND category<>'' GROUP BY category")}
 
         cards: dict[int, dict] = {}
-        for r in self.db.q("SELECT product_id, shop_id, uz_product, uz_title, variant, uz_title_uz, variant_uz, title, uz_sku, sku_title "
-                           "FROM uzum_skus "
+        for r in self.db.q("SELECT product_id, shop_id, uz_product, uz_title, variant, uz_title_uz, variant_uz, title, uz_sku, sku_title, "
+                           "category, card_price, card_comm, card_comm_min FROM uzum_skus "
                            "ORDER BY sku_id"):
             cards.setdefault(r["product_id"], r)
 
@@ -568,6 +575,9 @@ class Sklad(Boxes):
                 "id": pid, "name": p["name"], "article": p["article"], "barcode": p["barcode"],
                 "image": f"/photo/{p['photo']}" if p["photo"] else picture(images.get(pid)),
                 "shops": shops.get(pid, []), "uz": by_shop.get(pid, []), "sold": max(sold, 0), "sales_known": sales_known,
+                "card": cards.get(pid, {}).get("uz_title") or "",
+                "sold60": (uzum[pid]["sold60"] or 0) if pid in uzum else 0,
+                "sold_all": (uzum[pid]["sold_all"] or 0) if pid in uzum else 0,
                 **names(pid),
                 "category": p["category"], "min_qty": p["min_qty"], "cell": ", ".join(cells.get(pid, [])),
                 "places": ", ".join(places.get(pid, [])),
@@ -589,7 +599,8 @@ class Sklad(Boxes):
                 row.update(cost=p["cost"], cost_cny=p["cost_cny"], cost_usd=p["cost_usd"])
                 e, c0 = econ.get(pid), cards.get(pid) or {}
                 card_e = card_econ.get((c0.get("shop_id"), c0.get("uz_product"))) if c0.get("uz_product") else None
-                cat_e = cat_econ.get(p["category"]) if p["category"] else None
+                kind = c0.get("category") or p["category"]
+                cat_e = cat_econ.get(kind) if kind else None
                 src, use = "", None
                 for name, cand in (("uzum", e), ("card", card_e), ("category", cat_e)):
                     if cand and cand["sw"] and cand["pw"]:
@@ -597,10 +608,16 @@ class Sklad(Boxes):
                         break
                 priced = next((x for x in (e, card_e) if x and x["sw"] and x["pw"]), None)
                 price_uzum = round(priced["pw"] / priced["sw"]) if priced else 0
+                price_card = c0.get("card_price") or 0  # the price written in the card now, when nothing was sold yet
                 logistics = round(use["lw"] / use["sw"]) if use and src != "category" else 0
-                row.update(price_own=p["price"], price_uzum=price_uzum, price=p["price"] or price_uzum,
-                           comm_manual=p["comm_pct"] or 0, comm_auto=round(use["cw"] * 100 / use["pw"], 1) if use else 0,
-                           comm_src=src, logi=logistics)
+                comm_auto = round(use["cw"] * 100 / use["pw"], 1) if use else 0
+                if not comm_auto and c0.get("card_comm"):  # no sales anywhere: the range of the card, the higher end
+                    comm_auto, src = c0["card_comm"], "cardapi"
+                row.update(price_own=p["price"], price_uzum=price_uzum or price_card,
+                           price=p["price"] or price_uzum or price_card,
+                           comm_manual=p["comm_pct"] or 0, comm_auto=comm_auto, comm_src=src, logi=logistics,
+                           uz_category=c0.get("category") or "",
+                           comm_range=[c0.get("card_comm_min") or 0, c0.get("card_comm") or 0])
             rows.append(row)
         return rows
 

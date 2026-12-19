@@ -188,6 +188,8 @@ async def fetch_account(session, token: str) -> list[dict]:
                         "image": picture(sku.get("previewImage") or product.get("image")),
                         "uz_product": product.get("productId"), "uz_sku": str(sku.get("skuTitle") or ""),
                         "uz_title": clean(product.get("title"), 120), "variant": clean(sku.get("characteristics"), 80),
+                        "card_price": int(sku.get("price") or 0), "category": clean(product.get("category"), 120),
+                        "sold_all": int(sku.get("quantitySold") or 0), **card_commission(product),
                         "uz_title_uz": uzbek.get(sku["skuId"], ("", ""))[0],
                         "variant_uz": uzbek.get(sku["skuId"], ("", ""))[1],
                         "listed": int("amount" in stock), "sku_title": str(stock.get("skuTitle") or ""),
@@ -200,6 +202,24 @@ async def fetch_account(session, token: str) -> list[dict]:
     if no_fbs and any(r["fbs"] for r in rows):
         notes.append("Uzum не даёт ключу список FBS (403), цифры FBS взяты из карточек товаров")
     return Stocks(rows, skipped, notes)
+
+
+def _percent(value) -> float:
+    try:
+        value = float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if 0 < value < 1:  # a share, not percent
+        value *= 100
+    return round(value, 1) if 0 < value <= 100 else 0.0
+
+
+def card_commission(product: dict) -> dict:
+    """The commission range of the card (percent): Uzum asks the maximum for the price tiers it does not tell."""
+    dto = product.get("commissionDto") or {}
+    high, low = _percent(dto.get("maxCommission")), _percent(dto.get("minCommission"))
+    high = high or _percent(product.get("commission"))
+    return {"card_comm": high, "card_comm_min": min(low, high) if low else high}
 
 
 def _status(value) -> str:
@@ -256,7 +276,7 @@ async def fetch_returns(session, token: str, known: dict) -> list[dict]:
     return out
 
 
-async def fetch_sales(session, token: str, shop_ids: list, days: int = 30) -> list[dict]:
+async def fetch_sales(session, token: str, shop_ids: list, days: int = 60) -> list[dict]:
     """Order items of the last days (the finance list of the official API), newest first."""
     until = now()
     since = until - days * 86400
@@ -283,11 +303,19 @@ async def fetch_sales(session, token: str, shop_ids: list, days: int = 30) -> li
         if not part or len(items) >= (data.get("totalElements") or 0) or (dates and min(dates) < since):
             break
     # the date is checked again here: whatever is older than the period does not count
-    return [i for i in items if seconds(i) is None or seconds(i) >= since]
+    kept = []
+    for i in items:
+        when = seconds(i)
+        if when is None or when >= since:
+            i["_ts"] = when
+            kept.append(i)
+    return kept
 
 
 def apply_sales(sklad: Sklad, account: str, items: list[dict]) -> int:
-    """Pieces sold in 30 days per SKU. Returns how many pieces could not be matched to a SKU."""
+    """Pieces sold in 30 and in 60 days per SKU; the price, commission and logistics are those of the last 30 days.
+    Returns how many pieces could not be matched to a SKU."""
+    recent_from = now() - 30 * 86400
     db = sklad.db
     rows = db.q("SELECT sku_id, title, sku_title, uz_product, uz_sku FROM uzum_skus WHERE account=?", account)
     ids = {r["sku_id"] for r in rows}
@@ -299,6 +327,7 @@ def apply_sales(sklad: Sklad, account: str, items: list[dict]) -> int:
                 by_pair.setdefault((r["uz_product"], title), r["sku_id"])
                 by_title.setdefault(title, set()).add(r["sku_id"])
     sold: dict[int, int] = {}
+    sold60: dict[int, int] = {}
     money: dict[int, list] = {}  # sku -> [price total, commission total, logistics total] of the pieces sold
     lost = 0
     for item in items:
@@ -317,6 +346,9 @@ def apply_sales(sklad: Sklad, account: str, items: list[dict]) -> int:
         if sku is None:
             lost += units
         else:
+            sold60[sku] = sold60.get(sku, 0) + units
+            if item.get("_ts") is not None and item["_ts"] < recent_from:
+                continue  # older than 30 days: counts only for 60
             sold[sku] = sold.get(sku, 0) + units
             share = units / whole if whole else 1  # commission and logistics are totals of the whole line
             m = money.setdefault(sku, [0.0, 0.0, 0.0])
@@ -327,7 +359,8 @@ def apply_sales(sklad: Sklad, account: str, items: list[dict]) -> int:
         for sku_id in ids:
             n = sold.get(sku_id, 0)
             one = [round(x / n) for x in money.get(sku_id, [0, 0, 0])] if n else [0, 0, 0]
-            db.run("UPDATE uzum_skus SET sold30=?, price30=?, comm30=?, log30=? WHERE sku_id=?", n, *one, sku_id)
+            db.run("UPDATE uzum_skus SET sold30=?, sold60=?, price30=?, comm30=?, log30=? WHERE sku_id=?",
+                   n, sold60.get(sku_id, 0), *one, sku_id)
     return lost
 
 
@@ -733,7 +766,7 @@ def apply(sklad: Sklad, account: str, rows: list[dict]) -> dict:
                 pid, new = _product_for(sklad, row)
                 created += new
             if before and before["fbo"] > 0 and row["fbo"] == 0:
-                gone.append(row["title"])
+                gone.append(_gone_line(row["title"], before, row.get("sold_all")))
             if pid and before and before["title"] != row["title"]:
                 db.run("UPDATE products SET name=? WHERE id=? AND name=?", row["title"], pid, before["title"])
             if pid and row["cost"]:
@@ -744,9 +777,14 @@ def apply(sklad: Sklad, account: str, rows: list[dict]) -> dict:
                    int(row["fbs_on"]), int(row["dbs_on"]), pid, now())
             image = row.get("image", "")
             db.run("UPDATE uzum_skus SET image=?, barcode=?, sku_title=?, product_title=?, listed=?, uz_product=?, "
-                   "uz_sku=?, sold30=? WHERE sku_id=?", picture(image), row["barcode"], row.get("sku_title", ""),
-                   row.get("product_title", ""), row.get("listed", 0), row.get("uz_product"), row.get("uz_sku", ""),
-                   (before or {}).get("sold30"), row["sku_id"])
+                   "uz_sku=?, sold30=?, sold60=?, price30=?, comm30=?, log30=? WHERE sku_id=?", picture(image),
+                   row["barcode"], row.get("sku_title", ""), row.get("product_title", ""), row.get("listed", 0),
+                   row.get("uz_product"), row.get("uz_sku", ""), (before or {}).get("sold30"),
+                   (before or {}).get("sold60") or 0, (before or {}).get("price30") or 0,
+                   (before or {}).get("comm30") or 0, (before or {}).get("log30") or 0, row["sku_id"])
+            db.run("UPDATE uzum_skus SET card_price=?, card_comm=?, card_comm_min=?, category=?, sold_all=? WHERE sku_id=?",
+                   row.get("card_price", 0), row.get("card_comm", 0), row.get("card_comm_min", 0),
+                   row.get("category", ""), row.get("sold_all", 0), row["sku_id"])
             db.run("UPDATE uzum_skus SET uz_title=?, variant=?, uz_title_uz=?, variant_uz=? WHERE sku_id=?",
                    row.get("uz_title", ""), row.get("variant", ""), row.get("uz_title_uz", ""),
                    row.get("variant_uz", ""), row["sku_id"])
@@ -754,10 +792,20 @@ def apply(sklad: Sklad, account: str, rows: list[dict]) -> dict:
         for sku_id in [k for k, r in old.items() if r["shop_id"] not in closed]:  # no longer listed in this account
             db.run("DELETE FROM uzum_skus WHERE sku_id=?", sku_id)
         if gone:
-            text = "\n".join(f"• {name}" for name in gone[:20])
+            text = "\n".join(gone[:20])
             more = f"\n…и ещё {len(gone) - 20}" if len(gone) > 20 else ""
             sklad.notify(f"🟣 Закончилось на складе Uzum (FBO): {len(gone)}\n{text}{more}", "stock")
     return {"skus": len(rows), "created": created}
+
+
+def _gone_line(title: str, before: dict, sold_all=None) -> str:
+    """The name of the SKU that ran out and how fast it sold: 30 days, 60 days and all time."""
+    parts = []
+    for label, value in (("30 дн", before.get("sold30")), ("60 дн", before.get("sold60")),
+                         ("всего", sold_all if sold_all else before.get("sold_all"))):
+        if value:
+            parts.append(f"{label}: {value}")
+    return f"• {title}" + (" — продано " + " · ".join(parts) if parts else "")
 
 
 class UzumSync:
@@ -909,7 +957,7 @@ class UzumSync:
                         except Exception:
                             log.exception("invoices of %s not tied", name)
                     try:  # sales for the reports; stocks stay even if this fails
-                        apply_sales(self.sklad, name, await fetch_sales(session, token, sorted({r["shop_id"] for r in rows})))
+                        apply_sales(self.sklad, name, await fetch_sales(session, token, sorted({r["shop_id"] for r in rows}), 60))
                     except UzumError as e:
                         errors.append(f"{name}, продажи: {e}")
                     except Exception:
@@ -925,6 +973,11 @@ class UzumSync:
                         errors.append(f"{name}: не удалось загрузить возвраты")
             if loaded:
                 self.sklad.db.set_setting("uzum_at", now())
+                try:  # tell about the goods that will run out soon, not only about those that already did
+                    from .money import Money
+                    Money(self.sklad).early_warning()
+                except Exception:
+                    log.exception("early warning failed")
             self.sklad.db.set_setting("uzum_error", "; ".join(errors))
             return {**total, "errors": errors}
 

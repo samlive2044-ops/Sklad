@@ -22,6 +22,7 @@ from .money import Money
 from .core import (CHANNELS, TOPICS, ROLE_NAMES, STATUS_NAMES, TYPES, Forbidden, Sklad, SkladError, as_int, need, today)
 from .uzum import invoice_facts, invoice_list
 from .cabinet import NOT_SET, CabinetError
+from .tenants import CURRENT, Ctx, Live, MAIN, Tenants
 
 log = logging.getLogger("web")
 STATIC = Path(__file__).resolve().parent.parent / "webapp"
@@ -40,11 +41,49 @@ def qr_rows(code: str) -> list[str]:
 PICTURE_WAIT = 12
 
 
-def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name: str = "", uzum=None, data_dir=None,
+SCRAPERS = ("curl", "wget", "httpx", "python-requests", "scrapy", "go-http", "libwww", "axios", "node-fetch", "java/")
+
+
+class _Photos:
+    """The pictures folder of the client whose request is being served."""
+
+    def __truediv__(self, name):
+        return CURRENT.get().home / "photos" / name
+
+    def mkdir(self, **kw):
+        (CURRENT.get().home / "photos").mkdir(**kw)
+
+
+def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = "", uzum=None, data_dir=None,
               cabinet=None) -> web.Application:
+    """sklad is the registry of clients (Tenants); a single Sklad still works, as the only, main client."""
     secure = public_url.startswith("https://")
-    money = Money(sklad)
-    photos = Path(data_dir or ".") / "photos"
+    if isinstance(sklad, Tenants):
+        tenants = sklad
+    else:
+        tenants = Tenants.single(Ctx(MAIN, "Склад", Path(data_dir) if data_dir else None, sklad, Money(sklad), uzum, cabinet))
+    sklad, money, uzum, cabinet = Live("sklad"), Live("money"), Live("uzum"), Live("cabinet")
+    photos = _Photos()
+
+    def which_client(request: web.Request) -> Ctx:
+        """Whose database this request is about: from Telegram, from the cookie, from a link. Unknown means the main one
+        (where a foreign token simply does not exist)."""
+        init_data = request.headers.get("X-Init-Data", "")
+        if init_data and bot_token:
+            try:
+                data = safe_parse_webapp_init_data(bot_token, init_data)
+                return tenants.find_by_tg(data.user.id if data.user else None) or tenants.main
+            except ValueError:
+                return tenants.main
+        key = request.match_info.get("key")
+        if key is not None:  # a personal address names its own database, whatever cookie the browser holds
+            return (tenants.get(key.split("~", 1)[0]) if "~" in key else None) or tenants.main
+        for raw in (request.query.get("t", ""), request.cookies.get(COOKIE, "")):
+            if "~" in raw:
+                ctx = tenants.get(raw.split("~", 1)[0])
+                if ctx:
+                    return ctx
+        return tenants.main
 
     def current_user(request: web.Request) -> dict | None:
         init_data = request.headers.get("X-Init-Data", "")
@@ -69,6 +108,16 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
 
     @web.middleware
     async def guard(request: web.Request, handler):
+        ua = request.headers.get("User-Agent", "").lower()
+        if request.path.startswith(("/static/", "/sw.js")) and (not ua or any(w in ua for w in SCRAPERS)):
+            return web.Response(status=403, text="")  # stops the lazy copy with curl, not a determined one
+        mark = CURRENT.set(which_client(request))
+        try:
+            return await inside(request, handler)
+        finally:
+            CURRENT.reset(mark)
+
+    async def inside(request: web.Request, handler):
         try:
             if request.path.startswith("/api/"):
                 user = current_user(request)
@@ -136,7 +185,11 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
 
     async def login(request):
         form = await request.post()
-        user = sklad.check_token(str(form.get("t", "")), "login", consume=True)
+        raw = str(form.get("t", ""))
+        ctx = tenants.get(raw.split("~", 1)[0]) if "~" in raw else None
+        if ctx:
+            CURRENT.set(ctx)
+        user = sklad.check_token(raw, "login", consume=True)
         if not user:
             return simple_page("<h1>Ссылка не действует</h1><p>Она одноразовая и живёт 10 минут. "
                                "Нажмите в боте «Ссылка на сайт», чтобы получить новую.</p>")
@@ -144,6 +197,103 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         response.set_cookie(COOKIE, sklad.make_token(user["id"], "session", SESSION_TTL), max_age=SESSION_TTL,
                             httponly=True, samesite="Lax", secure=secure, path="/")
         return response
+
+    SIGNIN = ('<h1>Склад</h1><form method="post" action="/signin"><label>Почта<input name="login" '
+              'autocomplete="username" required></label><label>Пароль<input name="password" type="password" '
+              'autocomplete="current-password" required></label><button class="btn primary">Войти</button></form>'
+              '<p class="sub">Входя, вы соглашаетесь пользоваться складом только для своей работы, не копировать '
+              'программу и не передавать доступ другим людям.</p>')
+
+    REGISTER = ('<h1>Регистрация в складе</h1><form method="post" action="/register"><input type="hidden" name="c" '
+                'value="{code}">{mail}<label>Пароль (не короче 8 символов)<input name="password" type="password" '
+                'autocomplete="new-password" minlength="8" required></label><label>Пароль ещё раз<input name="again" '
+                'type="password" autocomplete="new-password" minlength="8" required></label>'
+                '<button class="btn primary">Зарегистрироваться</button></form><p class="sub">Пароль знаете только вы: '
+                'он хранится в зашифрованном виде, владелец сервиса его не видит. Регистрируясь, вы соглашаетесь '
+                'пользоваться складом только для своей работы, не копировать программу и не передавать доступ.</p>')
+
+    def register_form(code: str, row: dict, error: str = "") -> web.Response:
+        mail = "" if row["login"] else ('<label>Ваша почта<input name="email" type="email" autocomplete="email" '
+                                        'required></label>')
+        note = f'<p class="error">{html.escape(error)}</p>' if error else ""
+        return simple_page(note + REGISTER.format(code=html.escape(code, quote=True), mail=mail))
+
+    async def register_page(request):
+        code = request.query.get("c", "")
+        row = tenants.pending(code)
+        if not row:
+            return simple_page("<h1>Ссылка не действует</h1><p>Она одноразовая и живёт 3 дня. Попросите новую.</p>")
+        return register_form(code, row)
+
+    async def register(request):
+        form = await request.post()
+        code = str(form.get("c", ""))
+        row = tenants.pending(code)
+        if not row:
+            return simple_page("<h1>Ссылка не действует</h1><p>Она одноразовая и живёт 3 дня. Попросите новую.</p>")
+        try:
+            ctx = tenants.register(code, str(form.get("email", "")), str(form.get("password", "")), str(form.get("again", "")))
+        except SkladError as e:
+            return register_form(code, row, str(e))
+        owner = ctx.sklad.db.one("SELECT * FROM users WHERE role='owner' AND active=1 ORDER BY id")
+        response = web.Response(status=303, headers={"Location": "/"})
+        response.set_cookie(COOKIE, ctx.sklad.make_token(owner["id"], "session", SESSION_TTL), max_age=SESSION_TTL,
+                            httponly=True, samesite="Lax", secure=secure, path="/")
+        return response
+
+    async def signin_page(_):
+        return simple_page(SIGNIN)
+
+    async def signin(request):
+        form = await request.post()
+        ip = request.headers.get("X-Forwarded-For", "").split(",")[-1].strip() or request.remote or ""
+        try:
+            ctx = tenants.verify(str(form.get("login", "")), str(form.get("password", "")), ip)
+        except SkladError as e:
+            return simple_page(f'<h1>Вход</h1><p>{html.escape(str(e))}</p><p><a href="/signin">Назад</a></p>')
+        owner = ctx.sklad.db.one("SELECT * FROM users WHERE role='owner' AND active=1 ORDER BY id") if ctx else None
+        if not owner:
+            return simple_page('<h1>Вход</h1><p>Неверный логин или пароль.</p><p><a href="/signin">Назад</a></p>')
+        response = web.Response(status=303, headers={"Location": "/"})
+        response.set_cookie(COOKIE, ctx.sklad.make_token(owner["id"], "session", SESSION_TTL), max_age=SESSION_TTL,
+                            httponly=True, samesite="Lax", secure=secure, path="/")
+        return response
+
+    def admin(request):
+        """Only the owner of the main database runs the service for the others."""
+        need(request["user"], 3)
+        if CURRENT.get().slug != MAIN:
+            raise Forbidden("Это может только владелец сервиса")
+
+    async def clients(request):
+        admin(request)
+        return web.json_response({"clients": tenants.clients(), "bot": bot_name, "site": public_url.rstrip("/")})
+
+    def start_link(code: str) -> str:
+        return f"https://t.me/{bot_name}?start=own_{code}" if bot_name else ""
+
+    def reg_link(reg: str) -> str:
+        return f"{public_url.rstrip('/')}/register?c={reg}"
+
+    async def client_add(request):
+        admin(request)
+        made = tenants.create((await body(request)).get("name", ""))
+        return web.json_response({"link": reg_link(made["reg"]), "tg": start_link(made["code"])})
+
+    async def client_reset(request):
+        admin(request)
+        return web.json_response({"link": reg_link(tenants.reset_password((await body(request))["slug"])["reg"])})
+
+    async def client_code(request):
+        admin(request)
+        code = tenants.new_code((await body(request))["slug"])
+        return web.json_response({"code": code, "link": start_link(code)})
+
+    async def client_active(request):
+        admin(request)
+        data = await body(request)
+        tenants.set_active(data["slug"], bool(data.get("active")))
+        return web.json_response({"ok": True})
 
     async def permanent(request):
         """A person's own address: opening it signs in this browser."""
@@ -188,7 +338,8 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         return web.json_response({
             "user": {"id": u["id"], "name": u["name"], "role": u["role"], "role_name": ROLE_NAMES[u["role"]]},
             "warehouses": sklad.warehouses(), "types": TYPES, "statuses": STATUS_NAMES, "channels": CHANNELS,
-            "today": today(), "lang": u.get("lang") or "", "bot": bot_name, "uzum": bool(uzum and uzum.enabled)})
+            "today": today(), "lang": u.get("lang") or "", "bot": bot_name, "uzum": bool(uzum and uzum.enabled),
+            "client": CURRENT.get().name, "admin": CURRENT.get().slug == MAIN and u["role"] == "owner"})
 
     async def language(request):
         sklad.set_lang(request["user"], (await body(request)).get("lang"))
@@ -265,6 +416,8 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
             return web.json_response(money.profit(u, q.get("from", ""), q.get("to", "")))
         if kind == "uzum":
             return web.json_response(money.uzum_summary(u))
+        if kind == "shop":
+            return web.json_response(money.shop_list(u, q.get("account", ""), q.get("shop", ""), q.get("days") or 45))
         if kind == "movement":
             return web.json_response(money.movement(u, q.get("from", ""), q.get("to", "")))
         return web.json_response(money.purchase(u, q.get("days") or 45))
@@ -519,6 +672,11 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         data = await body(request)
         return web.json_response(sklad.move_box(request["user"], data["id"], data.get("place", "")))
 
+    async def box_disband(request):
+        data = await body(request)
+        ids = data["ids"] if data.get("ids") is not None else [data["id"]]
+        return web.json_response(sklad.disband_many(request["user"], ids, bool(data.get("writeoff")), data.get("reason") or ""))
+
     async def box_item(request):
         data = await body(request)
         return web.json_response(sklad.set_box_item(request["user"], data["id"], data["product_id"], data["qty"]))
@@ -609,7 +767,7 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
                                                    "Content-Disposition": 'attachment; filename="akt-otpravki.pdf"'})
         if kind == "backup":
             need(user, 3)
-            copy = sklad.db.export(Path(data_dir or ".") / "backups")
+            copy = sklad.db.export(CURRENT.get().home / "backups")
             content = copy.read_bytes()
             copy.unlink()  # the temporary copy made above
             return web.Response(body=content, headers={
@@ -646,7 +804,7 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         web.get("/static/invoice.js", page("invoice.js", "application/javascript")),
         web.get("/static/boxes.js", page("boxes.js", "application/javascript")),
         web.get("/api/boxes", box_list), web.get("/api/box", box_one), web.post("/api/boxes", box_add),
-        web.post("/api/box/place", box_place), web.post("/api/box/item", box_item), web.get("/api/pick", pick),
+        web.post("/api/box/place", box_place), web.post("/api/box/disband", box_disband), web.post("/api/box/item", box_item), web.get("/api/pick", pick),
         web.get("/api/qr", qr),
         web.get("/api/rates", rates), web.post("/api/rates", rates_save), web.post("/api/cost", cost_save), web.post("/api/price", price_save), web.post("/api/comm", comm_save),
         web.get("/static/i18n.js", page("i18n.js", "application/javascript")), web.get("/static/uz.js", dictionary),
@@ -659,6 +817,9 @@ def build_app(sklad: Sklad, bot_token: str = "", public_url: str = "", bot_name:
         web.post("/api/uzum/fbs", fbs), web.post("/api/photo", photo_upload),
         web.get("/manifest.webmanifest", manifest), web.get("/icon.svg", icon), web.get("/health", health),
         web.get("/login", login_page), web.post("/login", login), web.get("/download", download),
+        web.get("/signin", signin_page), web.post("/signin", signin), web.get("/register", register_page), web.post("/register", register),
+        web.get("/api/clients", clients), web.post("/api/clients", client_add), web.post("/api/clients/reset", client_reset),
+        web.post("/api/clients/code", client_code), web.post("/api/clients/active", client_active),
         web.post("/api/logout", logout), web.get("/api/me", me), web.get("/k/{key}", permanent),
         web.get("/api/uzum/accounts", cabinets), web.post("/api/uzum/accounts", cabinet_add),
         web.post("/api/uzum/accounts/delete", cabinet_remove), web.get("/api/dashboard", dashboard),
