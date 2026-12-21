@@ -162,7 +162,16 @@ function cabinetForm() {
 }
 
 // ---------------------------------------------------------------- reports
-const REPORTS = { uzum: "Продажи Uzum", purchase: "Что заказать", movement: "Мой склад: приход и расход", profit: "Прибыль не с Uzum" };
+const REPORTS = { uzum: "Продажи Uzum", purchase: "Что заказать", movement: "Мой склад: приход и расход" };
+// «сезонный»: the product is hidden in the reports until «Показать сезонные» is ticked
+let showSeasonal = false;
+function seasonBox(x, redraw) {
+  return h("label", { class: "check", title: "Сезонный товар: не показывать в отчётах" },
+    h("input", { type: "checkbox", checked: x.seasonal || null, onchange: async (e) => {
+      try { await api("/api/seasonal", { id: x.id, on: e.target.checked }); x.seasonal = e.target.checked; toast(e.target.checked ? "Скрыт как сезонный" : "Снова показывается"); redraw(); }
+      catch (err) { toast(err.message); }
+    } }), " сезонный");
+}
 const ABOUT = {
   uzum: "Что лежит на Uzum и сколько продалось за 30 дней, за 60 дней и за всё время, по вашим магазинам. «За всё время» Uzum считает сам.",
   purchase: "Какие товары кончатся раньше, чем через указанное число дней, и сколько штук заказать. Считается по продажам за 30 дней. «Всего есть» = у вас + на складе Uzum + едет к вам. Числа Uzum берутся из кабинета сами, поэтому они есть, даже если вы ничего не вносили.",
@@ -179,22 +188,29 @@ async function shopDialog(s) {
     try {
       const q = new URLSearchParams({ kind: "shop", account: s.account, shop: s.shop, days: days.value || 45 });
       const r = await api("/api/report?" + q);
-      const rows = r.rows.filter((x) => !only.checked || x.ended || x.order > 0);
+      const rows = r.rows.filter((x) => (!only.checked || x.ended || x.order > 0) && (showSeasonal || !x.seasonal));
       const order = rows.reduce((sum, x) => sum + x.order, 0);
       body.replaceChildren(h("p", { class: "sub" }, `${tr("Закончилось")}: ${r.rows.filter((x) => x.ended).length} · ${tr("Заказать всего, шт")}: ${num(order)}`),
-        table(["Товар", "За 30 дней", "За 60 дней", "За всё время", "Есть", "Хватит, дней", "Заказать"],
-          rows.map((x) => [named(x.image, x.title, x.card), x.sold, x.sold60, x.sold_all, x.have, x.ended ? tr("закончился") : x.left, x.order]),
+        table(["Товар", "За 30 дней", "За 60 дней", "За всё время", "Есть", "Хватит, дней", "Заказать", ""],
+          rows.map((x) => [named(x.image, x.title, x.card), x.sold, x.sold60, x.sold_all, x.have, x.ended ? tr("закончился") : x.left, x.order, seasonBox(x, draw)]),
           "Заказывать нечего: запаса хватает."));
     } catch (e) { body.replaceChildren(h("div", { class: "error" }, e.message)); }
   };
+  const seasonal = h("input", { type: "checkbox", checked: showSeasonal || null, onchange: (e) => { showSeasonal = e.target.checked; draw(); } });
   days.addEventListener("change", draw); only.addEventListener("change", draw);
   openDialog(s.shop, field("На сколько дней нужен запас", days),
-    h("label", { class: "check" }, only, " Только закончившиеся и те, что нужно заказать"), body);
+    h("label", { class: "check" }, only, " Только закончившиеся и те, что нужно заказать"),
+    h("label", { class: "check" }, seasonal, " Показать сезонные"), body);
   await draw();
 }
 
+function viewSwitch(redraw) {
+  return h("div", { class: "actions" }, ...[["cards", "Карточками"], ["table", "Таблицей"]].map(([id, label]) =>
+    h("button", { type: "button", class: "btn" + ((state.reportView || "cards") === id ? " primary" : ""), onclick: () => { state.reportView = id; redraw(); } }, label)));
+}
+
 async function reportsPage() {
-  if (!state.report || (state.report === "profit" && !atLeast("owner"))) state.report = "uzum";
+  if (!REPORTS[state.report]) state.report = "uzum";
   const kind = state.report, out = h("div");
   const from = dateInput(state.from), to = dateInput(state.to), days = h("input", { type: "number", min: "1", value: state.coverDays || 45 });
   const load = async () => {
@@ -214,15 +230,34 @@ async function reportsPage() {
           h("button", { class: "btn", type: "button", onclick: (e) => { e.stopPropagation(); shopDialog(s); } }, "Что закончилось и что заказать")), h("div", { class: "kpis" },
           kpiBox("Продано за 30 дней, шт", s.sold), kpiBox("Продано за 60 дней, шт", s.sold60), kpiBox("Продано за всё время, шт", s.sold_all),
           kpiBox("На складе Uzum, шт", s.fbo), kpiBox("FBS/DBS, шт", s.fbs),
-          kpiBox("Позиций всего", s.skus), kpiBox("Из них закончились", s.empty, true)))),
-        r.top.length ? h("h2", null, "Что лучше всего продаётся") : null,
-        r.top.length ? table(["Товар", "За 30 дней", "За 60 дней", "За всё время", "Есть на Uzum", "Хватит, дней"],
-          r.top.map((x) => [named(x.image, x.title, x.shop), x.sold, x.sold60, x.sold_all, x.fbo + x.fbs, x.days]), "") : null].filter(Boolean));
+          kpiBox("Позиций всего", s.skus), kpiBox("Из них закончились", s.empty, true),
+          s.rev30 !== undefined ? kpiBox("Выручка за 30 дней, сум", s.rev30) : null,
+          s.rev60 !== undefined ? kpiBox("Выручка за 60 дней, сум", s.rev60) : null))),
+        r.top.length ? h("div", { class: "head" }, h("h2", null, "Что лучше всего продаётся"), viewSwitch(load)) : null,
+        r.top.length && state.reportView === "table" ? table(["Товар", "За 30 дней", "За 60 дней", "За всё время", "Есть на Uzum", "Хватит, дней"],
+          r.top.map((x) => [named(x.image, x.title, x.shop), x.sold, x.sold60, x.sold_all, x.fbo + x.fbs, x.days]), "") : null,
+        ...(r.top.length && state.reportView !== "table" ? salesCards(r.top, (x) => `${x.sku}: ${tr("30 дн")} ${num(x.sold)} · ${tr("60 дн")} ${num(x.sold60)} · ` +
+          `${tr("всего")} ${num(x.sold_all)} · ${tr("на Uzum")} ${num(x.fbo + x.fbs)}` + (x.days !== null ? ` · ${tr("хватит на")} ${num(x.days)} ${tr("дн.")}` : "") +
+          (x.rev30 ? ` · ${num(x.rev30)} ${tr("сум")}` : "")) : [])].filter(Boolean));
       else if (kind === "movement") out.replaceChildren(table(["Товар", "Было", "Пришло", "Ушло", "Стало"],
         r.rows.map((x) => [x.name, x.start_qty, x.came, x.left_qty, x.end_qty]), "За этот период на вашем складе ничего не приходило и не уходило."));
-      else if (kind === "purchase") out.replaceChildren(table(["Товар", "Продано за 30 дней", "У вас", "На Uzum", "Едет к вам", "Всего есть", "Хватит, дней", "Заказать"],
-        r.rows.filter((x) => inIp(x.uz)).map((x) => [named(x.image, x.name, x.card), x.per_month, x.own, x.fbo, x.inbound, x.have, x.left, x.order]),
-        "Заказывать нечего: по продажам за 30 дней запаса хватает."));
+      else if (kind === "purchase") {
+        const rows = r.rows.filter((x) => inIp(x.uz) && (showSeasonal || !x.seasonal));
+        const yuan = rows.reduce((s, x) => s + x.order * (x.cny || 0), 0);
+        const seasonal = h("input", { type: "checkbox", checked: showSeasonal || null, onchange: (e) => { showSeasonal = e.target.checked; load(); } });
+        out.replaceChildren(h("label", { class: "check" }, seasonal, " Показать сезонные"),
+          atLeast("owner") ? h("p", null, h("b", null, tr("Заказ на сумму") + `: ¥${num(Math.round(yuan))}`),
+            h("span", { class: "sub" }, " " + tr("по цене в Китае из «Себестоимости»; товары без цены не входят"))) : null,
+          viewSwitch(load),
+          state.reportView === "table" || !rows.length ? table(["Товар", "Продано за 30 дней", "У вас", "На Uzum", "Едет к вам", "Всего есть", "Хватит, дней", "Заказать", ...(atLeast("owner") ? ["Сумма, ¥"] : []), ""],
+            rows.map((x) => [named(x.image, x.name, x.card), x.per_month, x.own, x.fbo, x.inbound, x.have, x.left, x.order,
+              ...(atLeast("owner") ? [x.cny ? Math.round(x.order * x.cny) : "—"] : []), seasonBox(x, load)]),
+            "Заказывать нечего: по продажам за 30 дней запаса хватает.")
+            : h("div", null, ...salesCards(rows.map((x) => ({ ...x, shop: (x.uz && x.uz[0] && x.uz[0][1]) || tr("Без магазина"),
+              group: x.card || x.name, title: x.name, sold: x.order })),
+              (x) => h("span", null, h("b", null, `${tr("заказать")} ${num(x.order)} шт`), ` · ${x.name} · ${tr("продано за 30 дней")} ${num(x.per_month)} · ` +
+                `${tr("есть")} ${num(x.have)} · ${tr("хватит на")} ${num(x.left)} ${tr("дн.")}` + (atLeast("owner") && x.cny ? ` · ¥${num(Math.round(x.order * x.cny))}` : ""), " ", seasonBox(x, load)), "заказать")));
+      }
       else out.replaceChildren(...[
         h("div", { class: "kpis" }, kpiBox("Выручка", r.revenue), kpiBox("Себестоимость", r.cost),
           kpiBox("Расходы", r.expenses.reduce((s, e) => s + e.amount, 0)), kpiBox("Прибыль", r.profit)),
@@ -299,7 +334,7 @@ async function costPage() {
     const showGain = () => {
       const e = econ(r);
       if (!e.price) return gainLine.replaceChildren(tr("Нет цены продажи: впишите её или дождитесь продаж на Uzum"));
-      const note = { card: "по этой карточке", category: "по категории", manual: "ваша", cardapi: "по карточке Uzum, верхняя ставка" }[e.src];
+      const note = { card: "по этой карточке", category: "по категории", manual: "ваша", uzum: "по продажам", cardapi: "из карточки Uzum" }[e.src];
       const bits = [tr(`Цена продажи ${num(e.price)}`), tr(`Комиссия ${e.pct}% = ${num(e.comm)}`) + (note ? " (" + tr(note) + ")" : ""),
         tr(`Логистика ${num(e.logi)}`)];
       if (e.profit === null) bits.push(tr("Нет себестоимости: прибыль не посчитать"));
@@ -380,9 +415,31 @@ async function costPage() {
     found = rows;
     manyButton.textContent = tr(`Поставить всем найденным (${rows.length})`);
     manyButton.disabled = !rows.length;
-    list.replaceChildren(...[...rows.slice(0, costView.shown).map(priceRow),
-      rows.length > costView.shown ? h("button", { class: "btn wide", type: "button",
-        onclick: () => { costView.shown += 60; draw(); } }, `Показать ещё (${num(rows.length - costView.shown)})`) : null,
+    const groups = new Map();
+    for (const r of rows) (groups.get(r.group) || groups.set(r.group, []).get(r.group)).push(r);
+    const cards = [...groups.values()];
+    const costCard = (items) => {
+      const first = items[0], e = items.map(econ);
+      const stock = items.reduce((s, r) => s + r.good + (r.fbo || 0), 0);
+      const sum = items.reduce((s, r) => s + (r.good + (r.fbo || 0)) * (r.cost || 0), 0);
+      const profits = e.filter((x) => x.profit !== null);
+      const box = h("details", { class: "card costcard" }, h("summary", null, thumb(first.image, first.name, "thumb"),
+        h("span", { class: "costname" }, h("b", null, pick(first.card, first.card_uz) || first.name),
+          h("span", { class: "sub" }, `${(first.shops || []).join(", ")} · SKU: ${items.length} · ${tr("остаток")} ${num(stock)} шт · ${num(sum)} ${tr("сум")}`),
+          h("span", { class: "chips" },
+            items.some((r) => !r.cost) ? chip(tr("нет себестоимости"), "amber") : null,
+            profits.length ? chip(`${tr("прибыль с 1 шт")} ${num(Math.min(...profits.map((x) => x.profit)))}…${num(Math.max(...profits.map((x) => x.profit)))}`,
+              profits.some((x) => x.profit < 0) ? "red" : "green") : null,
+            first.rev30 ? chip(`${tr("выручка 30 дн")} ${num(items.reduce((s, r) => s + (r.rev30 || 0), 0))}`, "blue") : null,
+            first.rev60 ? chip(`${tr("60 дн")} ${num(items.reduce((s, r) => s + (r.rev60 || 0), 0))}`) : null))));
+      let filled = false;
+      box.addEventListener("toggle", () => { if (box.open && !filled) { filled = true; box.append(...items.map(priceRow)); } });
+      if (cards.length === 1) { box.open = true; filled = true; box.append(...items.map(priceRow)); }
+      return box;
+    };
+    list.replaceChildren(...[...cards.slice(0, costView.shown).map(costCard),
+      cards.length > costView.shown ? h("button", { class: "btn wide", type: "button",
+        onclick: () => { costView.shown += 60; draw(); } }, `Показать ещё (${num(cards.length - costView.shown)})`) : null,
       rows.length ? null : h("div", { class: "card empty" }, "Ничего не найдено.")].filter(Boolean));
   };
   const reset = () => { costView.shown = 60; draw(); };
@@ -393,6 +450,9 @@ async function costPage() {
   const cnyRate = h("input", { type: "number", min: "0", step: "any", inputmode: "decimal", value: rate.cny || "" });
   const usdRate = h("input", { type: "number", min: "0", step: "any", inputmode: "decimal", value: rate.usd || "" });
   count(); draw();
+  const tabs = h("div", { class: "actions" }, ...[["cost", "Себестоимость"], ["unit", "Юнит-экономика"]].map(([id, label]) =>
+    h("button", { type: "button", class: "btn" + ((costView.tab || "cost") === id ? " primary" : ""), onclick: () => { costView.tab = id; render(); } }, label)));
+  if (costView.tab === "unit") return [h("div", { class: "head" }, h("h1", null, "Себестоимость")), tabs, unitEconomics(rate)];
   return [h("div", { class: "head" }, h("h1", null, "Себестоимость"), h("div", { class: "actions" },
       h("button", { class: "btn", type: "button", onclick: () => { toast("Готовлю таблицу, подождите до 30 секунд"); download("cost"); } }, "⬇ Скачать таблицу Excel"),
       h("button", { class: "btn", type: "button", onclick: () => importForm(true) }, "⬆ Загрузить таблицу"))),
@@ -402,15 +462,85 @@ async function costPage() {
         await api("/api/rates", { cny: cnyRate.value, usd: usdRate.value });
         toast("Курс сохранён"); await refresh();
       })),
+    tabs,
     totals,
     byShop,
     h("div", { class: "filters" }, search, shop, h("label", { class: "check" }, empty, " Только без себестоимости")),
-    h("div", { class: "card" }, h("b", null, "Одна цена сразу многим"),
-      h("p", { class: "sub" }, "Выберите магазин или найдите по SKU и названию, впишите цену и нажмите кнопку. Пустое поле в ¥ или $ не меняется."),
-      h("b", null, "Партия: посчитать карго за штуку"),
-      h("div", { class: "row dates" }, field("Карго за всю партию, $", batchCargo), field("Штук в партии", batchQty)), batchNote,
-      h("div", { class: "row dates" }, many.map(([, label, el]) => field(label, el))), manyButton),
     list];
+}
+
+// ---------------------------------------------------------------- unit economics: general formulas, for own and for new goods
+// profit = price - purchase - cargo - commission - logistics - fulfilment - storage - ads - tax - payout fee
+function unitEconomics(rate) {
+  const saved = stored("sklad-unit", {});
+  const fields = [
+    ["price", "Цена продажи, сум"], ["cny", "Закупка в Китае, ¥ за 1 шт"], ["cost", "или закупка в сумах за 1 шт"],
+    ["cargo", "Карго за 1 шт, $"], ["comm", "Комиссия Uzum, %"], ["liters", "Объём 1 шт, литров"],
+    ["per_liter", "Логистика за 1 литр, сум"], ["logi", "или логистика за 1 шт, сум"], ["ff", "Фулфилмент / упаковка за 1 шт, сум"],
+    ["storage", "Хранение за 1 шт, сум"], ["ads", "Реклама, % от цены"], ["tax", "Налог, % от цены"], ["payout", "Вывод денег, % от цены"]];
+  const keep = ["comm", "per_liter", "ff", "ads", "tax", "payout"]; // the same for most goods: remembered on this device
+  const inputs = Object.fromEntries(fields.map(([key, label]) => [key, h("input", { type: "number", min: "0", step: "any", inputmode: "decimal",
+    placeholder: "0", value: keep.includes(key) && saved[key] ? saved[key] : "", "aria-label": label })]));
+  const out = h("div", { class: "kpis" }), lines = h("div", { class: "sub" });
+  const val = (key) => Number(inputs[key].value) || 0;
+  const calc = () => {
+    store("sklad-unit", Object.fromEntries(keep.map((k) => [k, inputs[k].value])));
+    const price = val("price");
+    const buy = val("cost") || Math.round(val("cny") * (rate.cny || 0));
+    const cargo = Math.round(val("cargo") * (rate.usd || 0));
+    const logi = val("logi") || Math.round(val("liters") * val("per_liter"));
+    const pct = val("comm") + val("ads") + val("tax") + val("payout");
+    const fixed = buy + cargo + logi + val("ff") + val("storage");
+    const byPct = Math.round((price * pct) / 100);
+    const profit = price - fixed - byPct;
+    const tile = (label, value, bad) => h("div", { class: "kpi" + (bad ? " bad" : "") }, h("span", null, tr(label)), h("strong", null, value));
+    const even = pct < 100 ? Math.ceil(fixed / (1 - pct / 100)) : null;
+    out.replaceChildren(
+      tile("Прибыль с 1 шт, сум", num(profit), profit < 0),
+      tile("Маржа, %", price ? (Math.round((profit / price) * 1000) / 10) : "—", profit < 0),
+      tile("ROI, %", buy + cargo ? Math.round((profit / (buy + cargo)) * 1000) / 10 : "—", profit < 0),
+      tile("Точка безубыточности, сум", even === null ? "—" : num(even)),
+      tile("Цена для маржи 30%, сум", pct < 70 ? num(Math.ceil(fixed / (1 - (pct + 30) / 100))) : "—"));
+    lines.textContent = [`${tr("Закупка")} ${num(buy)}`, `${tr("карго")} ${num(cargo)}`, `${tr("логистика")} ${num(logi)}`,
+      `${tr("фулфилмент")} ${num(val("ff"))}`, `${tr("хранение")} ${num(val("storage"))}`,
+      `${tr("комиссия")} ${num(Math.round((price * val("comm")) / 100))}`, `${tr("реклама")} ${num(Math.round((price * val("ads")) / 100))}`,
+      `${tr("налог")} ${num(Math.round((price * val("tax")) / 100))}`, `${tr("вывод")} ${num(Math.round((price * val("payout")) / 100))}`].join(" · ");
+  };
+  Object.values(inputs).forEach((el) => el.addEventListener("input", calc));
+  // fill from one of our goods: its price, cost and the commission of its Uzum card
+  const own = state.rows.filter((r) => r.price || r.cost);
+  const from = searchPick(own.map((r) => [String(r.id), `${r.sku || r.name} · ${(r.shops || []).join(", ")}`]), "", (id) => {
+    const r = own.find((x) => String(x.id) === id);
+    if (!r) return;
+    const e = econ(r);
+    inputs.price.value = e.price || ""; inputs.cost.value = r.cost || ""; inputs.cny.value = ""; inputs.cargo.value = "";
+    inputs.comm.value = e.pct || ""; inputs.logi.value = e.logi || "";
+    calc();
+  }, "Взять данные товара");
+  calc();
+  return h("div", null,
+    h("p", { class: "sub" }, "Посчитайте товар до закупки или проверьте свой. Формулы общие: прибыль = цена − закупка − карго − логистика − фулфилмент − хранение − комиссия − реклама − налог − вывод. Курс берётся из «Себестоимости». Проценты комиссии, налога, рекламы и вывода запоминаются на этом устройстве."),
+    own.length ? h("div", { class: "card" }, h("b", null, tr("Свой товар")), from) : null,
+    h("div", { class: "card" }, h("div", { class: "grid2" }, fields.map(([key, label]) => field(label, inputs[key])))),
+    out, lines);
+}
+
+// reports as cards: shop → Uzum card → its SKUs
+function salesCards(items, line, label = "за 30 дней") {
+  const shops = new Map();
+  for (const x of items) {
+    const shop = shops.get(x.shop) || shops.set(x.shop, new Map()).get(x.shop);
+    (shop.get(x.group) || shop.set(x.group, []).get(x.group)).push(x);
+  }
+  return [...shops].flatMap(([shop, groups]) => [h("h2", null, shop), h("div", { class: "cards" }, [...groups.values()].map((skus) => {
+    const first = skus[0], sold = skus.reduce((s, x) => s + (x.sold || 0), 0);
+    const rev = skus.reduce((s, x) => s + (x.rev30 || 0), 0);
+    return h("details", { class: "card costcard" }, h("summary", null, thumb(first.image, first.card || first.title, "thumb"),
+      h("span", { class: "costname" }, h("b", null, first.card || first.title),
+        h("span", { class: "chips" }, chip(`${tr(label)} ${num(sold)} шт`, sold ? "green" : ""),
+          rev ? chip(`${num(rev)} ${tr("сум")}`, "blue") : null, skus.length > 1 ? chip(`SKU: ${skus.length}`) : null))),
+      h("ul", null, skus.map((x) => h("li", null, line(x)))));
+  }))]);
 }
 
 // ---------------------------------------------------------------- labels, like in the Uzum cabinet
@@ -608,4 +738,130 @@ function clientAccess(r) {
     r.link ? h("p", { class: "sub" }, "Передайте ссылку клиенту. Она одноразовая и живёт 3 дня: он откроет её, укажет почту и придумает пароль. После этого он входит на сайт по почте и паролю.") : null,
     r.tg ? h("p", { class: "sub" }, "Клиент открывает ссылку в Telegram и нажимает «Запустить»: бот привязывает его к его складу.") : null,
     h("div", { class: "foot" }, h("button", { class: "btn primary", type: "button", onclick: () => { closeDialog(); render(); } }, "Готово")));
+}
+
+// ---------------------------------------------------------------- goods on the way: batches from China
+function batchMoney(d) {
+  if (!atLeast("owner") || !d.lines.some((l) => l.price_cny > 0)) return null;
+  const yuan = d.lines.reduce((s, l) => s + l.qty * (l.price_cny || 0), 0);
+  const got = d.status === "received";
+  return h("div", { class: "batch" },
+    table(["Товар", "Штук", "¥ за 1 шт", "¥ всего", got ? "Себестоимость 1 шт, сум" : "Без карго, сум"],
+      d.lines.map((l) => [l.name, got ? (l.done_qty || 0) + (l.defect_qty || 0) : l.qty, l.price_cny || "—",
+        Math.round(l.qty * (l.price_cny || 0) * 100) / 100,
+        got ? l.cost || "—" : Math.round((l.price_cny || 0) * (d.rate_cny || 0))]), ""),
+    h("p", { class: "sub" }, `${tr("Партия")}: ¥${num(Math.round(yuan * 100) / 100)} · ${tr("курс")} ¥ ${num(d.rate_cny || 0)}, $ ${num(d.rate_usd || 0)} · ` +
+      `${tr("карго")} $${num(d.cargo_usd || 0)}`),
+    h("button", { class: "btn", type: "button", onclick: () => batchForm(d) }, "Карго и курс"));
+}
+function batchForm(d) {
+  const input = (v) => h("input", { type: "number", min: "0", step: "any", inputmode: "decimal", value: v || "" });
+  const cargo = input(d.cargo_usd), cny = input(d.rate_cny), usd = input(d.rate_usd);
+  openDialog(`${tr("Партия")} №${d.id}`, field("Карго за всю партию, $", cargo),
+    h("div", { class: "row dates" }, field("Курс юаня, сум", cny), field("Курс доллара, сум", usd)),
+    h("p", { class: "sub" }, "Себестоимость 1 шт = цена в юанях × курс + карго партии ÷ все штуки × курс доллара. Если партия уже принята, себестоимость пересчитается."),
+    submit("Сохранить", async () => {
+      await api("/api/batch", { id: d.id, cargo_usd: cargo.value, rate_cny: cny.value, rate_usd: usd.value });
+      closeDialog(); toast("Сохранено"); refresh();
+    }));
+}
+function batchList(pid) {
+  const box = h("div");
+  api("/api/batches?product=" + pid).then(({ batches }) => {
+    if (!batches.length) return;
+    box.replaceChildren(h("h2", null, "Партии"), table(["Партия", "Дата", "Штук", "¥ за 1 шт", "Карго 1 шт, $", "Себестоимость 1 шт, сум"],
+      batches.map((b) => [`№${b.number} (${tr("поставка")} ${b.doc})`, when(b.created_at), b.status === "received" ? (b.done_qty || 0) + (b.defect_qty || 0) : b.qty,
+        b.price_cny || "—", b.cargo_usd ? Math.round(b.cargo_usd * 100) / 100 : "—", b.status === "received" ? b.cost || "—" : tr("ещё в пути")]), ""));
+  }).catch(() => {});
+  return box;
+}
+function transitPage() {
+  const tab = state.transitTab || "way";
+  const supplies = state.docs.filter((d) => d.type === "supply");
+  const way = supplies.filter((d) => ["planned", "transit"].includes(d.status)), got = supplies.filter((d) => d.status === "received");
+  const list = tab === "way" ? way : got;
+  const tabButton = (id, label, n) => h("button", { type: "button", class: "btn" + (tab === id ? " primary" : ""),
+    onclick: () => { state.transitTab = id; render(); } }, `${tr(label)} (${n})`);
+  return [h("div", { class: "head" }, h("h1", null, "Товары в пути"), h("div", { class: "actions" },
+      atLeast("senior") && state.me.vision ? h("button", { class: "btn", type: "button", onclick: visionForm }, "📷 Скриншот 1688") : null,
+      atLeast("senior") ? h("button", { class: "btn primary", type: "button", onclick: () => newDoc("supply") }, "➕ Новая партия") : null)),
+    h("p", { class: "sub" }, "Каждая поставка из Китая = своя партия со своей ценой в юанях, курсом и карго. Когда товар приехал, нажмите «Принять товар» и впишите карго: себестоимость этой партии посчитается сама."),
+    h("div", { class: "actions" }, tabButton("way", "В пути", way.length), tabButton("got", "Принятые партии", got.length)),
+    list.length ? list.map((d) => { const card = docCard(d); const money = batchMoney(d); if (money) card.append(money); return card; })
+      : h("div", { class: "card empty" }, tab === "way" ? "Сейчас ничего не едет." : "Принятых партий пока нет.")];
+}
+// a screenshot of a 1688 order: Gemini reads it, the person checks which of our SKU each line is
+function visionForm() {
+  const file = h("input", { type: "file", accept: "image/*" });
+  openDialog("Партия по скриншоту 1688",
+    h("p", { class: "sub" }, "ИИ прочитает товары, количество и цену в юанях. Потом вы проверите, какому SKU соответствует каждая строка."),
+    field("Скриншот заказа", file),
+    submit("Прочитать", async () => {
+      if (!file.files[0]) throw new Error("Выберите скриншот");
+      const form = new FormData();
+      form.append("file", file.files[0]);
+      const { items } = await api("/api/supply/read", form);
+      visionCheck(items);
+    }));
+}
+function guessRows(text) {
+  const words = text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 1);
+  return state.rows.map((r) => {
+    const hay = [r.name, r.sku, r.card, r.card_uz, r.variant, r.variant_uz, r.article].join(" ").toLowerCase();
+    return [r, words.reduce((s, w) => s + (hay.includes(w) ? w.length : 0), 0)];
+  }).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([r]) => r);
+}
+function visionCheck(items) {
+  const rows = items.map((it) => {
+    const options = guessRows(it.title + " " + it.variant);
+    const choose = select([["", tr("— не добавлять —")], ...options.map((r) => [String(r.id), `${r.sku || r.name}${(r.shops || []).length ? " · " + r.shops.join(", ") : ""}`])],
+      options[0] ? String(options[0].id) : "");
+    const qty = h("input", { type: "number", min: "1", inputmode: "numeric", value: it.qty });
+    const cny = h("input", { type: "number", min: "0", step: "any", inputmode: "decimal", value: it.price_cny || "" });
+    return { it, choose, qty, cny };
+  });
+  openDialog("Проверьте товары",
+    h("p", { class: "sub" }, "Для каждой строки выберите SKU. Если нужного нет в списке, выберите «не добавлять» и добавьте его в следующем окне вручную."),
+    ...rows.map((r) => h("div", { class: "card" }, h("b", null, r.it.title), r.it.variant ? h("span", { class: "sub" }, " · " + r.it.variant) : null,
+      field("Наш SKU", r.choose), h("div", { class: "row dates" }, field("Штук", r.qty), field("¥ за 1 шт", r.cny)))),
+    submit("Дальше", async () => {
+      const preset = rows.filter((r) => r.choose.value).map((r) => ({ row: state.rows.find((x) => String(x.id) === r.choose.value), qty: r.qty.value, cny: r.cny.value }));
+      if (!preset.length) throw new Error("Не выбрано ни одного SKU");
+      newDoc("supply", preset);
+    }));
+}
+
+// ---------------------------------------------------------------- lost goods and paid storage
+async function lostPage() {
+  const r = await api("/api/lost");
+  const tab = state.lostTab || "lost";
+  const mineRow = (x) => (!state.acc || x.account === state.acc) && (!state.shop || x.shop === state.shop);
+  const lost = r.lost.filter(mineRow), paid = r.paid.filter(mineRow);
+  const tabButton = (id, label, n) => h("button", { type: "button", class: "btn" + (tab === id ? " primary" : ""),
+    onclick: () => { state.lostTab = id; render(); } }, `${tr(label)} (${n})`);
+  const byShop = (rows, card) => {
+    const groups = new Map();
+    for (const x of rows) (groups.get(x.shop) || groups.set(x.shop, []).get(x.shop)).push(x);
+    return [...groups].flatMap(([shop, items]) => [h("h2", null, (atLeast("owner") ? items[0].account + " · " : "") + shop), ...items.map(card)]);
+  };
+  const lostCard = (x) => h("div", { class: "card supply soon" },
+    h("div", { class: "head" }, h("b", null, x.name), h("span", { class: "tag red" }, `${tr("не хватает")} ${num(x.gap)} шт`)),
+    x.card ? h("p", { class: "sub" }, x.card) : null,
+    h("p", { class: "sub" }, `${tr("Принято Uzum по накладным")} ${num(x.accepted)} − ${tr("продано")} ${num(x.sold)} + ${tr("вернули покупатели")} ${num(x.returned)} − ` +
+      `${tr("вернули нам")} ${num(x.back)} ≠ ${tr("сейчас на Uzum")} ${num(x.fbo)} + ${tr("в обработке")} ${num(x.pending)} + ${tr("брак")} ${num(x.defected)}`),
+    x.missing ? h("p", null, h("span", { class: "tag red" }, `${tr("Uzum сам пишет: недостача")} ${num(x.missing)}`)) : null,
+    x.price ? h("p", { class: "sub" }, `${tr("На сумму примерно")} ${num(x.gap * x.price)} ${tr("сум")}`) : null,
+    x.proof.length ? h("details", null, h("summary", null, tr("Доказательства: накладные")), h("ul", null, x.proof.map((p) => h("li", null, p)))) : null);
+  const paidCard = (x) => h("div", { class: "card" },
+    h("div", { class: "head" }, h("b", null, x.name), h("span", { class: "tag red" }, `💰 ${num(x.amount)} ${tr("сум")}`)),
+    x.card ? h("p", { class: "sub" }, x.card) : null,
+    h("p", { class: "sub" }, `${tr("На Uzum")} ${num(x.fbo)} шт · ${tr("продано за 30 дней")} ${num(x.sold30)} · ${tr("цена хранения 1 шт")} ${num(x.price)} ${tr("сум")}`),
+    x.day ? h("p", null, `≈ ${num(x.day)} ${tr("сум в день")} · ≈ ${num(x.month)} ${tr("сум в месяц")}`) : null);
+  return [h("div", { class: "head" }, h("h1", null, "Потеряшки")), ipPicker(render),
+    h("div", { class: "actions" }, tabButton("lost", "Потеряшки", lost.length), tabButton("paid", "Платное хранение", paid.length)),
+    h("p", { class: "sub" }, tab === "lost"
+      ? "Товар, который должен быть у Uzum, но его нет. Счёт: принято по накладным − продано + вернули покупатели − вернули нам, против того, что Uzum показывает сейчас. Верно, если все накладные этого товара загружены в программу. Номера накладных — доказательство для запроса в поддержку Uzum."
+      : "SKU на платном хранении Uzum, сначала самые дорогие. Сумма — как её даёт Uzum; «в день» и «в месяц» — оценка: цена хранения 1 шт × штук на Uzum."),
+    ...(tab === "lost" ? (lost.length ? byShop(lost, lostCard) : [h("div", { class: "card empty" }, "Расхождений не найдено.")])
+      : (paid.length ? byShop(paid, paidCard) : [h("div", { class: "card empty" }, "Платного хранения сейчас нет.")]))];
 }

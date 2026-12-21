@@ -13,6 +13,8 @@ const FX = (() => {
 
   const PATHS = {
     stock: "M3 8l9-5 9 5v8l-9 5-9-5z M3 8l9 5 9-5 M12 13v8",
+    lost: "M11 4a7 7 0 1 0 0 14a7 7 0 1 0 0-14 M16 16l5 5 M11 8v4 M11 14.5v.5",
+    transit: "M3 6h11v10H3z M14 10h4l3 3v3h-7 M7 18.5a1.5 1.5 0 1 0 0 .01 M17 18.5a1.5 1.5 0 1 0 0 .01",
     tasks: "M8 5H5v16h14V5h-3 M9 3h6v4H9z M8.5 14l2.5 2.5 4.5-5",
     invoices: "M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7",
     returns: "M9 4L4 9l5 5 M4 9h10a6 6 0 0 1 0 12h-3",

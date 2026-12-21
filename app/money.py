@@ -1,10 +1,11 @@
 """Counterparties, prices on documents, payments, debts and reports. Money is the owner's business only."""
 from __future__ import annotations
 
+import json
 import math
 from datetime import datetime, timedelta
 
-from .core import TZ, Sklad, SkladError, as_int, clean, need, now, today, picture
+from .core import TZ, Sklad, SkladError, as_int, clean, need, now, today, picture, sku_code
 
 PARTNER_KINDS = {"supplier": "Поставщик", "client": "Клиент", "both": "Поставщик и клиент"}
 IN_CATEGORIES = ["Оплата от клиента", "Выплата Uzum", "Прочий приход"]
@@ -206,19 +207,44 @@ class Money:
         shops = self.db.q(
             "SELECT account, shop, COUNT(*) skus, COALESCE(SUM(fbo),0) fbo, COALESCE(SUM(fbs),0) fbs, SUM(sold30) sold, "
             "COALESCE(SUM(MAX(COALESCE(sold60,0), COALESCE(sold30,0))),0) sold60, COALESCE(SUM(MAX(COALESCE(sold_all,0), COALESCE(sold60,0), COALESCE(sold30,0))),0) sold_all, "
-            "SUM(CASE WHEN fbo+fbs<=0 THEN 1 ELSE 0 END) empty FROM uzum_skus GROUP BY account, shop ORDER BY account, shop")
-        top = self.db.q("SELECT title, account, shop, image, sold30 sold, MAX(COALESCE(sold60,0), COALESCE(sold30,0)) sold60, MAX(COALESCE(sold_all,0), COALESCE(sold60,0), COALESCE(sold30,0)) sold_all, fbo, fbs FROM uzum_skus "
+            "SUM(CASE WHEN fbo+fbs<=0 THEN 1 ELSE 0 END) empty, COALESCE(SUM(rev30),0) rev30, COALESCE(SUM(rev60),0) rev60 "
+            "FROM uzum_skus GROUP BY account, shop ORDER BY account, shop")
+        top = self.db.q("SELECT title, account, shop, shop_id, uz_product, uz_title card, variant, uz_sku, sku_title, image, sold30 sold, "
+                        "MAX(COALESCE(sold60,0), COALESCE(sold30,0)) sold60, MAX(COALESCE(sold_all,0), COALESCE(sold60,0), COALESCE(sold30,0)) sold_all, "
+                        "fbo, fbs, COALESCE(rev30,0) rev30, COALESCE(rev60,0) rev60 FROM uzum_skus "
                         "WHERE sold30>0 OR sold_all>0 ORDER BY sold30 DESC, sold_all DESC, title LIMIT 300")
         for r in top:
             r["image"] = picture(r["image"])
             r["days"] = int(max(r["fbo"] + r["fbs"], 0) * 30 / r["sold"]) if r["sold"] else None
+            r["group"] = f"u{r['shop_id']}-{r['uz_product']}" if r["uz_product"] else r["title"]
+            r["sku"] = sku_code(r) or r["title"]
+        if user["role"] != "owner":  # money of the sales is the owner's
+            for r in shops + top:
+                r.pop("rev30", None), r.pop("rev60", None)
         return {"shops": shops, "top": top, "loaded": any(s["sold"] is not None for s in shops)}
+
+    def seasonal(self) -> set:
+        """Products marked «сезонный»: the reports hide them until they are wanted again."""
+        try:
+            return set(json.loads(self.db.setting("seasonal", "[]")))
+        except ValueError:
+            return set()
+
+    def set_seasonal(self, user: dict, pid, on) -> bool:
+        need(user, 2)
+        pid = as_int(pid, "Товар", 1)
+        with self.db.tx():
+            marked = self.seasonal()
+            (marked.add if on else marked.discard)(pid)
+            self.db.set_setting("seasonal", json.dumps(sorted(marked)))
+        return bool(on)
 
     def shop_list(self, user: dict, account: str, shop: str, days=45) -> dict:
         """Every SKU of one shop: what ran out, how it sold and how many to order for `days` of stock."""
         need(user, 2)
         days = as_int(days, "Дней запаса", 1)
         stock = {r["id"]: r for r in self.sklad.stock(user)}
+        marked = self.seasonal()
         rows = []
         for u in self.db.q("SELECT * FROM uzum_skus WHERE account=? AND shop=? ORDER BY title", clean(account, 80), clean(shop, 80)):
             r = stock.get(u["product_id"]) or {}
@@ -226,7 +252,8 @@ class Money:
             have = max(r.get("available", 0), r.get("fbs", 0), 0) + r.get("fbo", u["fbo"]) + r.get("inbound", 0) \
                 if r else max(u["fbo"] + u["fbs"], 0)
             want = math.ceil(month * days / 30) + (r.get("min_qty", 0) if r else 0)
-            rows.append({"title": u["title"], "card": u["uz_title"] or "", "image": picture(u["image"]), "fbo": u["fbo"],
+            rows.append({"id": u["product_id"], "seasonal": u["product_id"] in marked,
+                         "title": u["title"], "card": u["uz_title"] or "", "image": picture(u["image"]), "fbo": u["fbo"],
                          "fbs": u["fbs"], "sold": month, "sold60": max(u["sold60"] or 0, month),
                          "sold_all": max(u["sold_all"] or 0, u["sold60"] or 0, month),
                          "inbound": r.get("inbound", 0) if r else 0, "have": have,
@@ -244,6 +271,7 @@ class Money:
             "SELECT m.product_id, -SUM(m.qty) n FROM moves m JOIN docs d ON d.id=m.doc_id "
             "WHERE d.type='ship' AND m.created_at>? GROUP BY m.product_id", since)}
         rows = []
+        marked = self.seasonal()
         for r in self.sklad.stock(user):
             if r["sales_known"]:  # sales in Uzum and outside it
                 month, own = r["sold"], max(r["available"], r["fbs"], 0)
@@ -252,7 +280,8 @@ class Money:
             want = math.ceil(month * days / 30) + r["min_qty"]
             have = own + r["inbound"] + r["fbo"]
             if want > have:
-                rows.append({"name": r["name"], "article": r["article"], "image": r["image"], "per_month": month,
+                rows.append({"id": r["id"], "seasonal": r["id"] in marked, "cny": r.get("cost_cny") or 0,
+                             "name": r["name"], "article": r["article"], "image": r["image"], "per_month": month,
                              "own": own, "fbo": r["fbo"], "inbound": r["inbound"], "uz": r["uz"],
                              "have": have, "order": want - have, "card": r.get("card") or "",
                              "sold60": r.get("sold60", 0), "sold_all": r.get("sold_all", 0),

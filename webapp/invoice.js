@@ -27,7 +27,8 @@ function supplyGoods(i) {
       h("span", null, "Товары в накладной: ", h("b", null, i.items.length))));
   box.addEventListener("toggle", () => {
     if (box.open && box.children.length < 2) {
-      box.append(table(["Товар", "Штрихкод", "План", "Факт"], i.items.map((x) => [named(x.image, x.name), x.barcode, x.qty, x.accepted]), ""));
+      box.append(table(["Товар", "Штрихкод", "План", "Факт", "Где лежит"],
+        i.items.map((x) => [named(x.image, x.name), x.barcode, x.qty, x.accepted, x.boxes || "—"]), ""));
     }
   });
   return box;
@@ -44,10 +45,12 @@ function supplyCard(i, redraw) {
     h("p", { class: "sub" }, [`Накладная №${i.number || "?"}`, label, i.stock && "📍 " + i.stock].filter(Boolean).join(" · ")),
     h("p", null, "📦 ", h("b", null, `${num(i.total)} шт`), i.accepted ? ` · принято ${num(i.accepted)}` : ""),
     supplyGoods(i),
+    i.doc_id ? (i.doc_note ? h("p", { class: "sub" }, "📦 " + i.doc_note) : null) : boxesLine(i),
     h("p", { class: "sub" }, i.doc_id ? `Со склада списано: отгрузка №${i.doc_id}` : i.state === "canceled" ? "" : "Со склада ещё не списано."),
     h("div", { class: "actions" },
       i.state === "waiting" ? h("button", { class: "btn", type: "button", onclick: () => dateForm(i, redraw) }, "🕒 Изменить дату") : null,
       i.state !== "canceled" ? h("button", { class: "btn", type: "button", onclick: () => download("act", i.id) }, "📄 Акт отправки") : null,
+      i.items.length && i.state !== "canceled" ? h("button", { class: "btn", type: "button", onclick: () => invoiceLabels(i) }, "🏷 Этикетки") : null,
       !i.doc_id && i.state !== "canceled" ? h("button", { class: "btn primary", type: "button", onclick: () => writeOffForm(i) }, "📤 Списать со склада") : null,
       i.state === "waiting" && atLeast("owner") ? h("button", { class: "btn danger", type: "button", onclick: () => cancelForm(i, redraw) }, "✖ Отменить накладную") : null));
 }
@@ -62,8 +65,53 @@ function supplyFacts(f) {
     ...f.newest.map((x) => h("p", { class: "sub raw" }, `№${x.number} · ${x.account} · ${x.shop} · ${x.created} · ${x.status} · ${x.raw}`)));
 }
 
+// boxes holding the goods of an invoice that is not picked yet
+function boxesLine(i) {
+  const boxes = [...new Set(i.items.flatMap((x) => (x.boxes || "").match(/№\d+/g) || []))];
+  if (!boxes.length || i.state === "canceled") return null;
+  return h("p", { class: "sub" }, `📦 ${tr("Где лежит")}: ${boxes.slice(0, 12).join(", ")}${boxes.length > 12 ? " …" : ""}`);
+}
+// labels of an invoice, the quantities taken from it, as in the Uzum cabinet
+async function invoiceLabels(i) {
+  try { labelItems = labelItems || (await api("/api/labels")).items; } catch (e) { return toast(e.message); }
+  const want = new Map(i.items.map((x) => ["s" + x.sku_id, x.qty]));
+  const rows = labelItems.filter((l) => want.has(l.key) && l.qr).map((l) => ({ item: l, input: h("input", { type: "number", min: "0", max: "3000",
+    inputmode: "numeric", value: want.get(l.key), "aria-label": "Сколько этикеток: " + l.code }) }));
+  if (!rows.length) return toast("Для этих SKU нет штрихкода Uzum");
+  const size = h("select", { "aria-label": "Размер этикетки", onchange: () => { sticker.size = size.value; store("sklad-label-size", size.value); } },
+    ...Object.entries(LABEL_SIZES).map(([key, s]) => h("option", { value: key }, sizeName(s) + (s.cols ? " · A4" : ""))));
+  size.value = sticker.size;
+  openDialog(`${tr("Этикетки")} · №${i.number || "?"}`,
+    h("p", { class: "sub" }, "Количество взято из накладной, его можно поменять."),
+    ...rows.map((r) => h("div", { class: "line pair" }, h("div", null, r.item.code, h("span", { class: "sub" }, [r.item.barcode, r.item.shop].filter(Boolean).join(" · "))), r.input)),
+    h("div", { class: "actions" }, size, h("button", { class: "btn primary", type: "button", onclick: () => {
+      const chosen = rows.map((r) => [r.item, Math.min(Math.max(Math.floor(Number(r.input.value) || 0), 0), 3000)]).filter(([, n]) => n);
+      if (!chosen.length) return toast("Впишите, сколько этикеток напечатать");
+      $("#print").replaceChildren(...labelPages(chosen, sticker.size));
+      window.print();
+    } }, "Печатать")));
+}
+// Uzum accepted less than the plan: a task until the manager looks into it
+function shortCard(s) {
+  return h("div", { class: "card supply soon" },
+    h("div", { class: "head" }, h("b", null, "📋 Недосдача"), h("span", { class: "tag red" }, `−${num(s.total - s.accepted)} шт`)),
+    h("p", null, h("b", null, s.title)),
+    h("p", { class: "sub" }, `${tr("Uzum принял")} ${num(s.accepted)} / ${num(s.total)}` + (s.doc_id ? ` · ${tr("отгрузка")} №${s.doc_id}` : "")),
+    h("ul", null, s.items.slice(0, 20).map((x) => h("li", null, `${x.name}: ${num(x.qty)} → ${num(x.accepted)}`))),
+    h("p", { class: "sub" }, "Что делать: проверьте, остался ли товар у нас или потерялся у Uzum. Если у Uzum, напишите в поддержку с номером накладной."),
+    h("div", { class: "actions" }, h("button", { class: "btn primary", type: "button", onclick: () => shortClose(s) }, "✅ Разобрался")));
+}
+function shortClose(s) {
+  const note = h("textarea", { rows: "3", maxlength: "300", placeholder: "Что выяснили" });
+  openDialog(s.title, field("Комментарий", note), submit("Закрыть задание", async () => {
+    await api("/api/shortage/close", { id: s.id, note: note.value });
+    closeDialog(); toast("Задание закрыто"); render();
+  }));
+}
+
 async function invoicesPage() {
   const r = await api("/api/invoices");
+  const short = atLeast("senior") ? await api("/api/shortages").catch(() => ({ items: [] })) : { items: [] };
   const inIp = (i) => (!state.acc || i.account === state.acc) && (!state.shop || i.shop === state.shop);
   const owner = atLeast("owner");
   const group = (i) => (owner ? `${i.account} · ${i.shop}` : i.shop);
@@ -127,23 +175,26 @@ async function invoicesPage() {
       h("div", { class: "kpi" }, h("span", null, "🔥 В ближайшие 4 дн."), h("strong", null, num(soon.length)),
         h("span", null, `${num(soon.reduce((s, i) => s + i.total, 0))} шт`))),
     h("div", { class: "actions" }, tab("date", "По дате"), tab("shops", owner ? "По ИП и магазинам" : "По магазинам"), tab("done", "Принятые")),
-    h("button", { class: "btn primary wide", type: "button", onclick: () => newSupply() }, "➕ Создать поставку в Uzum"),
+    h("div", { class: "actions" }, h("button", { class: "btn primary", type: "button", onclick: () => newSupply() }, "➕ Создать поставку в Uzum"),
+      atLeast("senior") ? h("button", { class: "btn", type: "button", onclick: autoplanDialog }, "🤖 Автоплан") : null),
     uzumLine(), // when it was loaded, what failed, and «Обновить из Uzum»
+    ...short.items.map(shortCard),
     host,
   ];
 }
 
 // ---------------------------------------------------------------- a new supply: goods, then warehouse and date
-async function newSupply(wantShop) {
+async function newSupply(wantShop, preset, straight) {
   let info;
   try { info = await request("/api/cabinet/shops"); } catch (e) { return toast(e.message); }
   if (!info.enabled) return openDialog("Создать поставку в Uzum", h("p", null, info.note), cabinetButton());
   if (!info.shops.length) return openDialog("Создать поставку в Uzum", h("p", null, "Магазинов пока нет. Нажмите «Обновить из Uzum»."));
   const chosen = new Map(), body = h("div"), list = h("div"), total = h("p");
+  for (const p of preset || []) chosen.set(p.sku_id, { id: p.sku_id, qty: p.qty, price: p.price || 1, name: p.name });
   const start = info.shops.find((s) => s.shop_id === wantShop) ||
     info.shops.find((s) => (!state.acc || s.account === state.acc) && (!state.shop || s.shop === state.shop)) || info.shops[0];
-  const shop = select(info.shops.map((s) => [String(s.shop_id), atLeast("owner") ? `${s.account} · ${s.shop}` : s.shop]), String(start.shop_id),
-    () => { chosen.clear(); search.value = ""; openShop(); });
+  const shop = searchPick(info.shops.map((s) => [String(s.shop_id), atLeast("owner") ? `${s.account} · ${s.shop}` : s.shop]), String(start.shop_id),
+    () => { chosen.clear(); search.value = ""; openShop(); }, "Магазин");
   const group = h("select", { onchange: () => { chosen.clear(); load(true); } });
   const groupBox = field("Габарит товаров", group);
   const search = h("input", { type: "search", placeholder: "Название, SKU, штрихкод" });
@@ -256,6 +307,49 @@ async function newSupply(wantShop) {
   openDialog("Создать поставку в Uzum", body);
   stepGoods();
   await openShop();
+  if (straight && chosen.size) {  // «Создать в кабинете»: straight to the warehouse and the date
+    try { await stepDate(); } catch (e) { toast(e.message); }
+  }
+}
+
+// ---------------------------------------------------------------- auto-plan: what to take to which shop
+async function autoplanDialog() {
+  let r;
+  try { r = await api("/api/autoplan"); } catch (e) { return toast(e.message); }
+  const s = r.settings;
+  const shopCard = (x) => {
+    const items = x.items.filter((i) => i.qty || i.short);
+    const preset = x.items.filter((i) => i.qty).map((i) => ({ sku_id: i.sku_id, qty: i.qty, price: i.price, name: i.name }));
+    return h("div", { class: "card supply" + (x.urgent ? " soon" : "") },
+      h("div", { class: "head" }, h("b", null, (atLeast("owner") ? x.account + " · " : "") + x.shop),
+        h("span", { class: "tag " + (x.urgent ? "red" : x.due ? "green" : "") }, `${num(x.total)} шт`)),
+      h("p", { class: "sub" }, x.reason),
+      table(["SKU", "На Uzum", "Едет", "Продаж в день", "Хватит на, дн", "Везти"],
+        items.map((i) => [i.name + (i.surge ? " 📈" : ""), i.fbo, i.coming, i.daily, i.left, i.qty + (i.short ? ` (${tr("не хватает")} ${i.short})` : "")]), ""),
+      preset.length ? h("div", { class: "actions" },
+        h("button", { class: "btn primary", type: "button", onclick: () => newSupply(x.shop_id, preset, true) }, "✅ Создать в кабинете"),
+        h("button", { class: "btn", type: "button", onclick: () => newSupply(x.shop_id, preset, false) }, "✏️ Изменить вручную")) : null);
+  };
+  openDialog("🤖 Автоплан накладных",
+    h("p", { class: "sub" }, `${tr("Запас на")} ${s.cover_days} ${tr("дн")} + ${tr("дорога")} ${s.lead_days} ${tr("дн")}; ${tr("не больше")} ${s.max_days} ${tr("дн, чтобы не платить за хранение")}; ${tr("машина от")} ${s.min_truck} ${tr("шт")}; ${tr("кратно")} ${s.round_to}.`),
+    h("p", { class: "sub" }, "Это подсказка. Накладная создаётся только когда вы нажмёте кнопку и выберете дату."),
+    atLeast("owner") ? h("button", { class: "btn", type: "button", onclick: () => autoplanSettings(s) }, "⚙️ Настройки") : null,
+    ...(r.shops.length ? r.shops.map(shopCard) : [h("div", { class: "card empty" }, "Сейчас везти ничего не нужно: на Uzum товара хватает.")]));
+}
+function autoplanSettings(s) {
+  const input = (v) => h("input", { type: "number", min: "0", inputmode: "numeric", value: v });
+  const f = Object.fromEntries(Object.entries(s).map(([k, v]) => [k, input(v)]));
+  openDialog("Настройки автоплана",
+    field("Запас на Uzum, дней (сколько дней продаж везём)", f.cover_days),
+    field("Не больше дней (дольше лежит — платное хранение)", f.max_days),
+    field("Дорога до склада Uzum и приёмка, дней", f.lead_days),
+    field("Машина: минимум штук на рейс (0 — без ограничения)", f.min_truck),
+    field("Кратно (например, 50 или 60 — по коробкам)", f.round_to),
+    field("Срочно, если товара осталось меньше чем на дней", f.urgent_days),
+    submit("Сохранить", async () => {
+      await api("/api/autoplan/settings", Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value])));
+      closeDialog(); toast("Сохранено"); autoplanDialog();
+    }));
 }
 
 async function dateForm(i, redraw) {

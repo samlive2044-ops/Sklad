@@ -611,8 +611,15 @@ class SellerCabinet:
                        json.dumps(stored, ensure_ascii=False), 0, 0, doc_id, "new", time_from // 1000, stock["title"])
                 self.sklad.db.run("UPDATE uzum_invoices SET act_state=1 WHERE shop_id=? AND number=?", shop_id, number)
                 self.sklad.event(user["id"], doc_id, f"Создана накладная Uzum №{number or '?'} ({shop['shop']}), {total} шт")
-                self.sklad.notify(f"🧾 Новая накладная в Uzum\nНакладная №{number or '?'}\nИП: {shop['account']}\n"
-                                  f"Магазин: {shop['shop']}\nВ накладной: {total} шт\nСоздал: {user['name']}", "invoice")
+                from .uzum import _where_text, inv_title
+                products = {r["sku_id"]: r["product_id"] for r in db.q("SELECT sku_id, product_id FROM uzum_skus")}
+                head = inv_title({"shop": shop["shop"], "number": number, "slot": time_from // 1000})
+                note = db.one("SELECT comment FROM docs WHERE id=?", doc_id) if doc_id else None
+                # already written off: the boxes it was taken from; otherwise where to take it
+                taken = f"\n📦 {note['comment']}" if note and note["comment"] else _where_text(db, stored, products)
+                self.sklad.notify(f"🧾 {head}\nНовая накладная в Uzum\nНакладная №{number or '?'}\nИП: {shop['account']}\n"
+                                  f"Магазин: {shop['shop']}\nВ накладной: {total} шт\nСоздал: {user['name']}"
+                                  + taken, "invoice")
         except Exception:
             log.exception("supply %s was created in Uzum but not remembered", number)
             warning = warning or "Накладная создана в Uzum. В списке она появится после «Обновить из Uzum»"

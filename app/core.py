@@ -13,8 +13,8 @@ from .boxes import Boxes
 from .db import DB
 
 TZ = timezone(timedelta(hours=5))  # Tashkent
-RANK = {"worker": 1, "senior": 2, "owner": 3}
-ROLE_NAMES = {"owner": "Владелец", "senior": "Старший склада", "worker": "Кладовщик"}
+RANK = {"worker": 1, "senior": 2, "manager": 2, "owner": 3}
+ROLE_NAMES = {"owner": "Владелец", "senior": "Старший склада", "manager": "Менеджер", "worker": "Кладовщик"}
 TYPES = {"supply": "Поставка", "ship": "Отгрузка", "transfer": "Перемещение",
          "return": "Возврат", "writeoff": "Списание", "count": "Пересчёт"}
 STATUS_NAMES = {"planned": "План", "transit": "В пути", "received": "Принято", "sent": "Отправлено",
@@ -49,7 +49,7 @@ class Forbidden(SkladError):
     pass
 
 
-VERSION = "6.5"  # shown by /start and on the supplies screen: one screenshot says what is deployed
+VERSION = "7.3"  # shown by /start and on the supplies screen: one screenshot says what is deployed
 
 
 # topics of the warehouse group, in the order they are created; the key is the kind of a notification
@@ -205,7 +205,7 @@ class Sklad(Boxes):
     def invite(self, user: dict, name: str, role: str) -> str:
         need(user, 3)
         name = clean(name, 60)
-        if not name or role not in ("senior", "worker"):
+        if not name or role not in ("senior", "manager", "worker"):
             raise SkladError("Укажите имя и роль сотрудника")
         code = secrets.token_urlsafe(9)
         self.db.run("INSERT INTO invites(code,name,role,expires) VALUES(?,?,?,?)", code, name, role, now() + 2 * 86400)
@@ -243,7 +243,7 @@ class Sklad(Boxes):
             if not target or target["role"] == "owner":
                 raise SkladError("Этого сотрудника изменить нельзя")
             if role:
-                if role not in ("senior", "worker"):
+                if role not in ("senior", "manager", "worker"):
                     raise SkladError("Неизвестная роль")
                 self.db.run("UPDATE users SET role=? WHERE id=?", role, staff_id)
             if active is not None:
@@ -318,6 +318,56 @@ class Sklad(Boxes):
                                   *[row[c] for c in cols], now())
             self.event(user["id"], None, f"Товар сохранён: {row['name']}")
             return pid
+
+    # ---------------------------------------------------------------- batches: every supply from China has its own cost
+    def _batch_money(self, doc_id: int, data: dict):
+        d = self.db.one("SELECT rate_cny, rate_usd, cargo_usd FROM docs WHERE id=?", doc_id)
+
+        def pick(key, what):
+            return money_value(data[key], what) if data.get(key) not in (None, "") else d[key]
+        self.db.run("UPDATE docs SET cargo_usd=?, rate_cny=?, rate_usd=? WHERE id=?",
+                    pick("cargo_usd", "Карго"), pick("rate_cny", "Курс юаня"), pick("rate_usd", "Курс доллара"), doc_id)
+
+    def _batch_cost(self, doc_id: int):
+        """Cost of one piece of this batch = yuan price x yuan rate + cargo of the batch / its pieces x dollar rate.
+        The product takes the cost of its latest received batch."""
+        d = self.db.one("SELECT rate_cny, rate_usd, cargo_usd FROM docs WHERE id=?", doc_id)
+        lines = self.db.q("SELECT id, product_id, qty, price_cny, done_qty, defect_qty FROM doc_lines WHERE doc_id=?", doc_id)
+        pieces = sum((l["done_qty"] if l["done_qty"] is not None else l["qty"]) + (l["defect_qty"] or 0) for l in lines)
+        per = (d["cargo_usd"] or 0) / pieces if pieces else 0
+        for l in lines:
+            if not l["price_cny"]:
+                continue
+            unit = int(round(l["price_cny"] * (d["rate_cny"] or 0) + per * (d["rate_usd"] or 0)))
+            self.db.run("UPDATE doc_lines SET cost=?, cargo_usd=? WHERE id=?", unit, round(per, 4), l["id"])
+            latest = self.db.one("SELECT d.id FROM docs d JOIN doc_lines x ON x.doc_id=d.id WHERE d.type='supply' "
+                                 "AND d.status='received' AND x.product_id=? AND x.price_cny>0 ORDER BY d.id DESC LIMIT 1",
+                                 l["product_id"])
+            if unit and latest and latest["id"] == doc_id:
+                self.db.run("UPDATE products SET cost=?, cost_cny=0, cost_usd=0 WHERE id=?", unit, l["product_id"])
+
+    def set_batch(self, user: dict, doc_id, data: dict) -> dict:
+        """Cargo and rates of a batch, also after it arrived: the cost is counted again."""
+        need(user, 3)
+        with self.db.tx():
+            d = self.doc(doc_id)
+            if d["type"] != "supply" or d["status"] == "canceled":
+                raise SkladError("Это не партия товара")
+            self._batch_money(d["id"], data)
+            if d["status"] == "received":
+                self._batch_cost(d["id"])
+            return self.doc(d["id"])
+
+    def batches(self, user: dict, pid) -> list[dict]:
+        need(user, 3)
+        pid = self.product(pid)["id"]
+        rows = self.db.q("SELECT d.id doc, d.status, d.created_at, d.rate_cny, d.rate_usd, "
+                         "l.qty, l.done_qty, l.defect_qty, l.price_cny, l.cargo_usd, l.cost FROM doc_lines l JOIN docs d ON d.id=l.doc_id "
+                         "WHERE d.type='supply' AND d.status<>'canceled' AND l.product_id=? AND (l.price_cny>0 OR l.cost>0) "
+                         "ORDER BY d.id", pid)
+        for n, r in enumerate(rows, 1):
+            r["number"] = n
+        return rows
 
     # ---------------------------------------------------------------- cost price in yuan and dollars
     def rates(self) -> dict:
@@ -512,11 +562,12 @@ class Sklad(Boxes):
         shops: dict[int, list[str]] = {}
         for r in self.db.q("SELECT DISTINCT product_id, shop FROM uzum_skus ORDER BY shop"):
             shops.setdefault(r["product_id"], []).append(r["shop"])
-        by_shop: dict[int, list] = {}  # [IP, shop, FBO, FBS, sold] so the screen can show one IP or one shop
-        for r in self.db.q("SELECT product_id, account, shop, SUM(fbo) fbo, SUM(fbs) fbs, SUM(sold30) sold FROM uzum_skus "
+        by_shop: dict[int, list] = {}  # [IP, shop, FBO, FBS, sold, SKU numbers] so the screen can show one IP or one shop
+        for r in self.db.q("SELECT product_id, account, shop, SUM(fbo) fbo, SUM(fbs) fbs, SUM(sold30) sold, "
+                           "GROUP_CONCAT(sku_id, ' ') skus, SUM(COALESCE(paid_amount,0)) paid FROM uzum_skus "
                            "GROUP BY product_id, account, shop ORDER BY account, shop"):
             by_shop.setdefault(r["product_id"], []).append(
-                [r["account"], r["shop"], r["fbo"], r["fbs"], r["sold"] or 0])
+                [r["account"], r["shop"], r["fbo"], r["fbs"], r["sold"] or 0, r["skus"] or "", r["paid"] or 0])
         cells: dict[int, list[str]] = {}
         f, a = where("warehouse_id")
         for r in self.db.q(f"SELECT * FROM cells WHERE cell<>''{f} ORDER BY warehouse_id", *a):
@@ -532,7 +583,8 @@ class Sklad(Boxes):
             "SELECT product_id, MAX(image) image FROM uzum_skus GROUP BY product_id")}
         uzum = {r["product_id"]: r for r in self.db.q(
             "SELECT product_id, SUM(fbo) fbo, SUM(fbs) fbs, MAX(fbs_on) fbs_on, MAX(dbs_on) dbs_on, SUM(sold30) sold, "
-            "SUM(MAX(COALESCE(sold60,0), COALESCE(sold30,0))) sold60, SUM(MAX(COALESCE(sold_all,0), COALESCE(sold60,0), COALESCE(sold30,0))) sold_all FROM uzum_skus GROUP BY product_id")}
+            "SUM(MAX(COALESCE(sold60,0), COALESCE(sold30,0))) sold60, SUM(MAX(COALESCE(sold_all,0), COALESCE(sold60,0), COALESCE(sold30,0))) sold_all, "
+            "COALESCE(SUM(rev30),0) rev30, COALESCE(SUM(rev60),0) rev60 FROM uzum_skus GROUP BY product_id")}
 
         # what the pieces sold in 30 days really earned: by product, by Uzum card and by category (for goods never sold)
         sums = ("SUM(price30*sold30) pw, SUM(comm30*sold30) cw, SUM(log30*sold30) lw, "
@@ -575,6 +627,7 @@ class Sklad(Boxes):
                 "id": pid, "name": p["name"], "article": p["article"], "barcode": p["barcode"],
                 "image": f"/photo/{p['photo']}" if p["photo"] else picture(images.get(pid)),
                 "shops": shops.get(pid, []), "uz": by_shop.get(pid, []), "sold": max(sold, 0), "sales_known": sales_known,
+                "paid": sum(x[6] for x in by_shop.get(pid, [])),
                 "card": cards.get(pid, {}).get("uz_title") or "",
                 "sold60": (uzum[pid]["sold60"] or 0) if pid in uzum else 0,
                 "sold_all": (uzum[pid]["sold_all"] or 0) if pid in uzum else 0,
@@ -611,11 +664,12 @@ class Sklad(Boxes):
                 price_card = c0.get("card_price") or 0  # the price written in the card now, when nothing was sold yet
                 logistics = round(use["lw"] / use["sw"]) if use and src != "category" else 0
                 comm_auto = round(use["cw"] * 100 / use["pw"], 1) if use else 0
-                if not comm_auto and c0.get("card_comm"):  # no sales anywhere: the range of the card, the higher end
+                if c0.get("card_comm"):  # the commission written in this SKU's Uzum card comes first, not an average
                     comm_auto, src = c0["card_comm"], "cardapi"
                 row.update(price_own=p["price"], price_uzum=price_uzum or price_card,
                            price=p["price"] or price_uzum or price_card,
                            comm_manual=p["comm_pct"] or 0, comm_auto=comm_auto, comm_src=src, logi=logistics,
+                           rev30=uzum[pid]["rev30"] if pid in uzum else 0, rev60=uzum[pid]["rev60"] if pid in uzum else 0,
                            uz_category=c0.get("category") or "",
                            comm_range=[c0.get("card_comm_min") or 0, c0.get("card_comm") or 0])
             rows.append(row)
@@ -673,7 +727,7 @@ class Sklad(Boxes):
         if not d:
             raise SkladError("Операция не найдена")
         d["lines"] = self.db.q("SELECT l.id, l.doc_id, l.product_id, l.qty, l.done_qty, l.defect_qty, l.bucket, "
-                               "p.name, p.article, p.barcode FROM doc_lines l "
+                               "l.price_cny, l.cargo_usd, l.cost, p.name, p.article, p.barcode FROM doc_lines l "
                                "JOIN products p ON p.id=l.product_id WHERE l.doc_id=? ORDER BY l.id", d["id"])
         d.pop("client_key", None)
         d.pop("partner_id", None)
@@ -740,6 +794,8 @@ class Sklad(Boxes):
             raw = data.get("lines") or []
             if not isinstance(raw, list) or not raw or len(raw) > 2000:
                 raise SkladError("Добавьте хотя бы один товар")
+            boss = RANK.get(user["role"], 0) >= 3
+            yuan: dict[int, float] = {}  # product -> price of one piece in yuan, a supply only
             lines, seen = [], set()
             for item in raw:
                 p = self.product(item.get("product_id"))
@@ -747,6 +803,8 @@ class Sklad(Boxes):
                 if (p["id"], bucket) in seen:
                     raise SkladError(f"«{p['name']}» добавлен дважды")
                 seen.add((p["id"], bucket))
+                if kind == "supply" and boss and item.get("price_cny"):
+                    yuan[p["id"]] = money_value(item.get("price_cny"), f"{p['name']}: цена в юанях")
                 if kind == "count":  # two unapproved counts would correct the same shortage twice
                     other = self.db.one("SELECT d.id FROM docs d JOIN doc_lines l ON l.doc_id=d.id WHERE d.type='count' "
                                         "AND d.status='pending' AND d.warehouse_id=? AND l.product_id=?", wid, p["id"])
@@ -776,14 +834,20 @@ class Sklad(Boxes):
                 "updated_at,updated_by,client_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 kind, status, wid, to_wid, clean(data.get("party"), 100), channel, eta, comment,
                 user["id"], now(), now(), user["id"], key)
+            if kind == "supply" and boss:  # the batch keeps the rates of its own day
+                rate = self.rates()
+                self.db.run("UPDATE docs SET rate_cny=?, rate_usd=?, cargo_usd=? WHERE id=?",
+                            money_value(data.get("rate_cny") or rate["cny"], "Курс юаня"),
+                            money_value(data.get("rate_usd") or rate["usd"], "Курс доллара"),
+                            money_value(data.get("cargo_usd") or 0, "Карго"), doc_id)
             for pid, qty, defect, bucket in lines:
                 expected = self.balance(pid, wid) if kind == "count" else None
                 if kind in ("ship", "transfer"):
                     self._check_free(pid, wid, qty, except_doc=doc_id)
                 if kind == "writeoff" and self.balance(pid, wid, bucket) < qty:
                     raise SkladError(f"«{self.product(pid)['name']}»: столько нет на складе")
-                self.db.run("INSERT INTO doc_lines(doc_id,product_id,qty,done_qty,defect_qty,bucket) VALUES(?,?,?,?,?,?)",
-                            doc_id, pid, qty, expected, defect, bucket)
+                self.db.run("INSERT INTO doc_lines(doc_id,product_id,qty,done_qty,defect_qty,bucket,price_cny) "
+                            "VALUES(?,?,?,?,?,?,?)", doc_id, pid, qty, expected, defect, bucket, yuan.get(pid, 0))
                 if kind == "return":
                     self.db.run("UPDATE doc_lines SET cost=(SELECT cost FROM products WHERE id=?) WHERE doc_id=? "
                                 "AND product_id=?", pid, doc_id, pid)
@@ -883,6 +947,8 @@ class Sklad(Boxes):
                 message = f"🚚 {self.title(d)} выехала, товар в пути\n{self._summary(d)}"
             elif kind == "supply" and action == "receive":
                 status = "received"
+                if RANK.get(user["role"], 0) >= 3 and any(data.get(k) not in (None, "") for k in ("cargo_usd", "rate_cny", "rate_usd")):
+                    self._batch_money(d["id"], data)
                 got = {int(x["line_id"]): x for x in data.get("lines") or []}
                 notes, rest = [], []
                 for l in d["lines"]:
@@ -901,7 +967,7 @@ class Sklad(Boxes):
                         note += f", брак {bad}"
                     if short > 0:
                         note += f", не хватает {short}"
-                        rest.append((l["product_id"], short))
+                        rest.append((l["product_id"], short, l.get("price_cny") or 0))
                     elif short < 0:
                         note += f", лишних {-short}"
                     notes.append(note)
@@ -910,8 +976,10 @@ class Sklad(Boxes):
                         "INSERT INTO docs(type,status,warehouse_id,party,eta,comment,created_by,created_at,updated_at,updated_by) "
                         "VALUES('supply','transit',?,?,?,?,?,?,?,?)",
                         wid, d["party"], "", f"Остаток поставки №{d['id']}", user["id"], now(), now(), user["id"])
-                    for pid, qty in rest:
-                        self.db.run("INSERT INTO doc_lines(doc_id,product_id,qty) VALUES(?,?,?)", new_id, pid, qty)
+                    self.db.run("UPDATE docs SET rate_cny=(SELECT rate_cny FROM docs WHERE id=?), "
+                                "rate_usd=(SELECT rate_usd FROM docs WHERE id=?) WHERE id=?", d["id"], d["id"], new_id)
+                    for pid, qty, cny in rest:
+                        self.db.run("INSERT INTO doc_lines(doc_id,product_id,qty,price_cny) VALUES(?,?,?,?)", new_id, pid, qty, cny)
                     notes.append(f"Недостающее остаётся в пути: поставка №{new_id}")
                 message = f"📦 Товар прибыл · {self.title(d)} → {d['warehouse']}\n" + "\n".join(notes[:15]) + f"\nПринял: {who}"
             elif kind in ("ship", "transfer") and action == "send":
@@ -950,6 +1018,8 @@ class Sklad(Boxes):
                 message = f"🔎 {self.title(d)} подтверждён, склад «{d['warehouse']}»\n" + ("\n".join(diff[:15]) if diff else "Расхождений нет")
 
             self.db.run("UPDATE docs SET status=?, updated_at=?, updated_by=? WHERE id=?", status, now(), user["id"], d["id"])
+            if kind == "supply" and action == "receive":
+                self._batch_cost(d["id"])
             self.event(user["id"], d["id"], f"{self.title(d)}: {STATUS_NAMES[status].lower()}")
             self.notify(message, "stock")
             self._low_alerts(before)
@@ -1027,8 +1097,81 @@ class Sklad(Boxes):
                                        "party": f"Uzum, возврат №{r['number']}", "lines": [
                                            l for l in lines if as_int(l.get("qty") or 0, "Годные") +
                                            as_int(l.get("defect_qty") or 0, "Брак") > 0]})
-            self.db.run("UPDATE uzum_returns SET doc_id=? WHERE id=?", d["id"], rid)
+            bad = any(as_int(l.get("defect_qty") or 0, "Брак") > 0 for l in lines)
+            self.db.run("UPDATE uzum_returns SET doc_id=?, sort_state=? WHERE id=?", d["id"], "sorting" if bad else "", rid)
             return d
+
+    # ---------------------------------------------------------------- after a return: the defect is sorted out
+    def _defects(self, doc_id) -> list[dict]:
+        d = self.doc(doc_id)
+        return [{"product_id": l["product_id"], "name": l["name"], "qty": l["defect_qty"] or 0}
+                for l in d["lines"] if (l["defect_qty"] or 0) > 0]
+
+    def sorting_returns(self, user: dict) -> list[dict]:
+        need(user, 1)
+        rows = self._returns("doc_id IS NOT NULL AND sort_state='sorting'")
+        for r in rows:
+            r["defects"] = self._defects(r["doc_id"])
+        return rows
+
+    def utilized_here(self, user: dict) -> list[dict]:
+        need(user, 1)
+        rows = self._returns("doc_id IS NOT NULL AND sort_state='utilized'")
+        for r in rows:  # a write-off keeps the pieces in qty, not in defect_qty
+            r["defects"] = [{"name": l["name"], "qty": l["qty"]} for l in self.doc(r["util_doc"])["lines"]] if r["util_doc"] else []
+        return rows
+
+    def utilize_return(self, user: dict, return_id, keep: bool = False) -> dict:
+        """The defect of a return is thrown away (written off our stock), or kept as defect."""
+        need(user, 2)
+        with self.db.tx():
+            rid = as_id(return_id, "Номер возврата")
+            r = self.db.one("SELECT * FROM uzum_returns WHERE id=? AND sort_state='sorting'", rid)
+            if not r:
+                raise SkladError("Этот возврат уже разобран. Обновите список.")
+            if keep:
+                self.db.run("UPDATE uzum_returns SET sort_state='kept' WHERE id=?", rid)
+                self.event(user["id"], r["doc_id"], f"Брак из возврата №{r['number']} оставлен на складе")
+                return {"ok": True}
+            wid = self.doc(r["doc_id"])["warehouse_id"]
+            lines = []
+            for x in self._defects(r["doc_id"]):
+                qty = min(x["qty"], self.balance(x["product_id"], wid, "defect"))
+                if qty > 0:
+                    lines.append({"product_id": x["product_id"], "qty": qty, "bucket": "defect"})
+            util = None
+            if lines:
+                d = self.create_doc(user, {"type": "writeoff", "warehouse_id": wid, "lines": lines,
+                                           "comment": f"Утилизация брака из возврата Uzum №{r['number']}"})
+                self.act(user, d["id"], "approve", {})
+                util = d["id"]
+            self.db.run("UPDATE uzum_returns SET sort_state='utilized', util_doc=? WHERE id=?", util, rid)
+            self.event(user["id"], util, f"Брак из возврата №{r['number']} утилизирован")
+            return {"ok": True, "doc_id": util}
+
+    def set_return_act(self, user: dict, return_id, photo: str) -> dict:
+        need(user, 1)
+        with self.db.tx():
+            rid = as_id(return_id, "Номер возврата")
+            r = self.db.one("SELECT number, shop FROM uzum_returns WHERE id=?", rid)
+            if not r:
+                raise SkladError("Возврат не найден")
+            self.db.run("UPDATE uzum_returns SET act_photo=?, act_ok=0 WHERE id=?", photo, rid)
+            self.event(user["id"], None, f"Акт возврата №{r['number']}: приложено фото")
+            self.notify(f"📄 Акт возврата №{r['number']} ({r['shop']}) приложил {user['name']}.\n"
+                        "Владелец: проверьте фото и одобрите на сайте: Возвраты.", "return")
+        return {"ok": True}
+
+    def approve_return_act(self, user: dict, return_id) -> dict:
+        need(user, 3)
+        with self.db.tx():
+            rid = as_id(return_id, "Номер возврата")
+            r = self.db.one("SELECT number FROM uzum_returns WHERE id=? AND act_photo<>''", rid)
+            if not r:
+                raise SkladError("У этого возврата нет фото акта")
+            self.db.run("UPDATE uzum_returns SET act_ok=1 WHERE id=?", rid)
+            self.event(user["id"], None, f"Акт возврата №{r['number']} одобрен")
+        return {"ok": True}
 
     def hide_return(self, user: dict, return_id):
         need(user, 2)
@@ -1046,8 +1189,9 @@ class Sklad(Boxes):
         out = []
         for r in ids:
             d = self.doc(r["id"])
-            source = self.db.one("SELECT account, shop FROM uzum_returns WHERE doc_id=?", d["id"]) or {}
+            source = self.db.one("SELECT id, account, shop, act_photo, act_ok FROM uzum_returns WHERE doc_id=?", d["id"]) or {}
             d["account"], d["shop"] = source.get("account", ""), source.get("shop", "")
+            d["return_id"], d["act_photo"], d["act_ok"] = source.get("id"), source.get("act_photo", ""), source.get("act_ok", 0)
             out.append(d)
         return out
 

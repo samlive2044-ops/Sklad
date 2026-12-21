@@ -190,6 +190,11 @@ async def fetch_account(session, token: str) -> list[dict]:
                         "uz_title": clean(product.get("title"), 120), "variant": clean(sku.get("characteristics"), 80),
                         "card_price": int(sku.get("price") or 0), "category": clean(product.get("category"), 120),
                         "sold_all": int(sku.get("quantitySold") or 0), **card_commission(product),
+                        # for lost goods and paid storage: what Uzum itself counts for this SKU
+                        "returned": int(sku.get("quantityReturned") or 0), "missing": int(sku.get("quantityMissing") or 0),
+                        "defected": int(sku.get("quantityDefected") or 0), "pending": int(sku.get("quantityPending") or 0),
+                        "paid_amount": int(sku.get("paidStorageAmount") or 0), "paid_price": int(sku.get("paidStoragePriceItem") or 0),
+                        "pstorage": int(bool(sku.get("pstorage"))),
                         "uz_title_uz": uzbek.get(sku["skuId"], ("", ""))[0],
                         "variant_uz": uzbek.get(sku["skuId"], ("", ""))[1],
                         "listed": int("amount" in stock), "sku_title": str(stock.get("skuTitle") or ""),
@@ -329,6 +334,7 @@ def apply_sales(sklad: Sklad, account: str, items: list[dict]) -> int:
     sold: dict[int, int] = {}
     sold60: dict[int, int] = {}
     money: dict[int, list] = {}  # sku -> [price total, commission total, logistics total] of the pieces sold
+    money60: dict[int, float] = {}  # sku -> what the pieces of 60 days were sold for
     lost = 0
     for item in items:
         if str(item.get("status") or "").upper() == "CANCELED":
@@ -347,6 +353,7 @@ def apply_sales(sklad: Sklad, account: str, items: list[dict]) -> int:
             lost += units
         else:
             sold60[sku] = sold60.get(sku, 0) + units
+            money60[sku] = money60.get(sku, 0.0) + float(item.get("sellerPrice") or 0) * units
             if item.get("_ts") is not None and item["_ts"] < recent_from:
                 continue  # older than 30 days: counts only for 60
             sold[sku] = sold.get(sku, 0) + units
@@ -359,8 +366,8 @@ def apply_sales(sklad: Sklad, account: str, items: list[dict]) -> int:
         for sku_id in ids:
             n = sold.get(sku_id, 0)
             one = [round(x / n) for x in money.get(sku_id, [0, 0, 0])] if n else [0, 0, 0]
-            db.run("UPDATE uzum_skus SET sold30=?, sold60=?, price30=?, comm30=?, log30=? WHERE sku_id=?",
-                   n, sold60.get(sku_id, 0), *one, sku_id)
+            db.run("UPDATE uzum_skus SET sold30=?, sold60=?, price30=?, comm30=?, log30=?, rev30=?, rev60=? WHERE sku_id=?",
+                   n, sold60.get(sku_id, 0), *one, round(money.get(sku_id, [0])[0]), round(money60.get(sku_id, 0)), sku_id)
     return lost
 
 
@@ -374,19 +381,46 @@ def apply_returns(sklad: Sklad, account: str, rows: list[dict]) -> int:
             old = db.one("SELECT * FROM uzum_returns WHERE id=?", r["id"])
             items = json.dumps(r["items"], ensure_ascii=False) if r["items"] is not None else (old or {}).get("items", "[]")
             hidden = old["hidden"] if old else int(first and r["status"] == "COMPLETED")
+            keep = old or {}  # what only the warehouse knows must survive every load
             db.run("INSERT OR REPLACE INTO uzum_returns(id,account,shop,number,type,status,created,paid_from,items,doc_id,hidden,work,"
-                   "shop_id,slot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", r["id"], account, r["shop"], r["number"], r["type"],
-                   r["status"], r["created"], r["paid_from"], items, (old or {}).get("doc_id"), hidden,
-                   (old or {}).get("work", ""), r.get("shop_id") or (old or {}).get("shop_id") or 0,
-                   (old or {}).get("slot") or 0)
+                   "shop_id,slot,sort_state,util_doc,act_photo,act_ok,warned) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   r["id"], account, r["shop"], r["number"], r["type"],
+                   r["status"], r["created"], r["paid_from"], items, keep.get("doc_id"), hidden,
+                   keep.get("work", ""), r.get("shop_id") or keep.get("shop_id") or 0,
+                   keep.get("slot") or 0, keep.get("sort_state") or "", keep.get("util_doc"), keep.get("act_photo") or "",
+                   keep.get("act_ok") or 0, keep.get("warned") or "")
             if not old and not hidden and r["status"] not in ("CANCELED", "UTILIZED"):
                 fresh += 1
                 if not first:
                     total = sum(i["qty"] for i in r["items"] or [])
                     paid = f"\nПлатное хранение с {r['paid_from']}" if r["paid_from"] else ""
                     sklad.notify(f"↩️ Uzum: новый возврат №{r['number']} ({r['shop']}), {total} шт{paid}", "return")
+        _return_alarms(sklad, account)
         db.set_setting(f"returns_from:{account}", db.setting(f"returns_from:{account}") or now())
     return fresh
+
+
+def _return_alarms(sklad: Sklad, account: str) -> None:
+    """Two warnings, each once: a return is about to go into paid storage, and one we took in is still open at Uzum."""
+    db = sklad.db
+    if not db.setting("return_alarms_from"):  # the first run after the update: old returns are marked, not announced
+        db.run("UPDATE uzum_returns SET warned=COALESCE(warned,'')||' paid open' WHERE COALESCE(warned,'')=''")
+        db.set_setting("return_alarms_from", str(now()))
+        return
+    soon = day(now() + 2 * 86400)
+    for r in db.q("SELECT * FROM uzum_returns WHERE account=? AND doc_id IS NULL AND hidden=0 "
+                  "AND status NOT IN ('CANCELED','UTILIZED','COMPLETED')", account):
+        paid = day(r["paid_from"]) if r["paid_from"] else ""
+        if paid and paid <= soon and "paid" not in (r["warned"] or ""):
+            sklad.notify(f"⚠️ Срочно забрать возврат №{r['number']} ({r['shop']})\nС {paid} Uzum начнёт брать за хранение.\n"
+                         "Старший: выберите дату выдачи и заберите товар.", "return")
+            db.run("UPDATE uzum_returns SET warned=? WHERE id=?", (r["warned"] or "") + " paid", r["id"])
+    for r in db.q("SELECT r.*, d.created_at taken FROM uzum_returns r JOIN docs d ON d.id=r.doc_id WHERE r.account=? "
+                  "AND r.status NOT IN ('COMPLETED','UTILIZED','CANCELED')", account):
+        if r["taken"] < now() - 2 * 86400 and "open" not in (r["warned"] or ""):
+            sklad.notify(f"❓ Возврат №{r['number']} ({r['shop']}) принят на склад {day(r['taken'])}, "
+                         f"но в Uzum он всё ещё не закрыт. Проверьте выдачу в кабинете Uzum.", "return")
+            db.run("UPDATE uzum_returns SET warned=? WHERE id=?", (r["warned"] or "") + " open", r["id"])
 
 
 def _product_for(sklad: Sklad, row: dict) -> tuple[int | None, bool]:
@@ -584,11 +618,107 @@ def invoice_facts(sklad: Sklad) -> dict:
     return facts | {"newest": newest}
 
 
+def box_places(db, pids=None) -> dict:
+    """Where the goods lie: «№12 (A-3) 30 шт» per product, the fullest box first."""
+    wanted = {p for p in (pids or []) if p}
+    out: dict = {}
+    for r in db.q("SELECT i.product_id, b.id, b.place, i.qty FROM box_items i JOIN boxes b ON b.id=i.box_id "
+                  "WHERE i.qty>0 ORDER BY i.product_id, i.qty DESC"):
+        if pids is None or r["product_id"] in wanted:
+            out.setdefault(r["product_id"], []).append(f"№{r['id']}" + (f" ({r['place']})" if r["place"] else "") + f" {r['qty']} шт")
+    return {k: ", ".join(v[:6]) + (f" и ещё {len(v) - 6}" if len(v) > 6 else "") for k, v in out.items()}
+
+
+def inv_title(inv) -> str:
+    """«Магазин · №накладной · дата»: the first line of every message about an invoice."""
+    if inv.get("slot"):
+        when = datetime.fromtimestamp(inv["slot"], TZ).strftime("%d.%m.%Y")
+    else:
+        when = ".".join(reversed(str(inv.get("created") or "").split("-")))
+    return " · ".join(x for x in (inv.get("shop") or "", f"№{inv.get('number') or '?'}", when) if x)
+
+
+def shortages(sklad: Sklad, user: dict) -> list[dict]:
+    """Invoices Uzum accepted short: a task for the manager until somebody looks into it."""
+    need(user, 2)
+    db = sklad.db
+    names = {r["sku_id"]: sku_code(r) or r["title"] for r in db.q("SELECT sku_id, title, sku_title, uz_sku FROM uzum_skus")}
+    out = []
+    for r in db.q("SELECT * FROM uzum_invoices WHERE short_state=1 ORDER BY accepted_at DESC, id DESC"):
+        items = [{"name": names.get(i["sku_id"]) or i["title"], "qty": i["qty"], "accepted": i["accepted"]}
+                 for i in json.loads(r["items"] or "[]") if i["accepted"] < i["qty"]]
+        out.append({"id": r["id"], "title": inv_title(r), "account": r["account"], "shop": r["shop"], "number": r["number"],
+                    "total": r["total"], "accepted": r["accepted"], "doc_id": r["doc_id"], "items": items})
+    return out
+
+
+def close_shortage(sklad: Sklad, user: dict, inv_id, note) -> dict:
+    need(user, 2)
+    db = sklad.db
+    with db.tx():
+        r = db.one("SELECT * FROM uzum_invoices WHERE id=? AND short_state=1", as_int(inv_id, "Накладная"))
+        if not r:
+            raise SkladError("Это задание уже закрыто")
+        note = " ".join(str(note or "").split())[:300]
+        db.run("UPDATE uzum_invoices SET short_state=2, short_note=? WHERE id=?", note, r["id"])
+        sklad.event(user["id"], r["doc_id"], f"Недосдача по накладной №{r['number']} разобрана: {note or 'без комментария'}")
+        sklad.notify(f"✅ Недосдача разобрана\n{inv_title(r)}\n{user['name']}: {note or 'без комментария'}", "task")
+    return {"ok": True}
+
+
+def lost_goods(sklad: Sklad, user: dict) -> list[dict]:
+    """Goods that should be at Uzum but are not: accepted by invoices − sold + returned by buyers − handed back to us,
+    against what Uzum shows now (on sale + waiting + defect). With the invoices as proof for a claim to Uzum."""
+    need(user, 2)
+    db = sklad.db
+    accepted: dict = {}
+    proof: dict = {}
+    for inv in db.q("SELECT number, shop, created, accepted_at, items FROM uzum_invoices WHERE done=1 AND canceled=0 ORDER BY id"):
+        for i in json.loads(inv["items"] or "[]"):
+            accepted[i["sku_id"]] = accepted.get(i["sku_id"], 0) + i["accepted"]
+            proof.setdefault(i["sku_id"], []).append(
+                f"№{inv['number']} · {inv['accepted_at'] or inv['created']} · план {i['qty']}, принято {i['accepted']}")
+    back: dict = {}
+    for r in db.q("SELECT items FROM uzum_returns WHERE status='COMPLETED' OR doc_id IS NOT NULL"):
+        for i in json.loads(r["items"] or "[]"):
+            back[i["sku_id"]] = back.get(i["sku_id"], 0) + i["qty"]
+    out = []
+    for s in db.q("SELECT * FROM uzum_skus"):
+        got = accepted.get(s["sku_id"], 0)
+        if not got and not s["missing"]:
+            continue
+        expected = got - (s["sold_all"] or 0) + (s["returned"] or 0) - back.get(s["sku_id"], 0)
+        there = (s["fbo"] or 0) + (s["pending"] or 0) + (s["defected"] or 0)
+        gap = max(expected - there, 0, s["missing"] or 0)
+        if gap <= 0:
+            continue
+        out.append({"sku_id": s["sku_id"], "account": s["account"], "shop": s["shop"] or "", "card": s["uz_title"] or "",
+                    "name": sku_code(s) or s["title"], "accepted": got, "sold": s["sold_all"] or 0, "returned": s["returned"] or 0,
+                    "back": back.get(s["sku_id"], 0), "fbo": s["fbo"] or 0, "pending": s["pending"] or 0,
+                    "defected": s["defected"] or 0, "missing": s["missing"] or 0, "gap": gap,
+                    "price": s["card_price"] or 0, "proof": proof.get(s["sku_id"], [])[-12:]})
+    out.sort(key=lambda x: (x["shop"], -x["gap"]))
+    return out
+
+
+def paid_storage(sklad: Sklad, user: dict) -> list[dict]:
+    """SKUs Uzum keeps in paid storage, the dearest first."""
+    need(user, 2)
+    out = []
+    for s in sklad.db.q("SELECT * FROM uzum_skus WHERE pstorage=1 OR paid_amount>0 ORDER BY paid_amount DESC, fbo DESC"):
+        day_cost = (s["paid_price"] or 0) * (s["fbo"] or 0)
+        out.append({"sku_id": s["sku_id"], "account": s["account"], "shop": s["shop"] or "", "card": s["uz_title"] or "",
+                    "name": sku_code(s) or s["title"], "fbo": s["fbo"] or 0, "sold30": s["sold30"] or 0,
+                    "amount": s["paid_amount"] or 0, "price": s["paid_price"] or 0, "day": day_cost, "month": day_cost * 30})
+    return out
+
+
 def invoice_list(sklad: Sklad, user: dict, limit: int = 300) -> list[dict]:
     """Supply invoices with the goods inside, newest first. Those without a date ahead are left out."""
     need(user, 1)
     db = sklad.db
-    skus = {r["sku_id"]: r for r in db.q("SELECT sku_id, title, sku_title, uz_sku, barcode, image FROM uzum_skus")}
+    skus = {r["sku_id"]: r for r in db.q("SELECT sku_id, title, sku_title, uz_sku, barcode, image, product_id FROM uzum_skus")}
+    places = box_places(db)
     out, finished = [], 0
     for r in db.q("SELECT * FROM uzum_invoices ORDER BY created DESC, id DESC"):
         if date_passed(r):
@@ -603,10 +733,13 @@ def invoice_list(sklad: Sklad, user: dict, limit: int = 300) -> list[dict]:
             items.append({"name": (sku_code(sku) if sku else "") or sku.get("title") or i["title"],
                           "title": sku.get("title") or i["title"],
                           "barcode": sku.get("barcode") or "", "image": picture(sku.get("image")),
-                          "qty": i["qty"], "accepted": i["accepted"]})
+                          "qty": i["qty"], "accepted": i["accepted"], "sku_id": i["sku_id"],
+                          "boxes": places.get(sku.get("product_id")) or ""})
+        note = db.one("SELECT comment FROM docs WHERE id=?", r["doc_id"]) if r["doc_id"] else None
         out.append({k: r[k] for k in ("id", "account", "shop", "number", "status_text", "created", "accepted_at",
                                       "total", "accepted", "doc_id", "shop_id", "slot", "stock")}
-                   | {"state": invoice_state(r), "items": items})
+                   | {"state": invoice_state(r), "items": items, "doc_note": (note or {}).get("comment") or "",
+                      "title": inv_title(r)})
     return out
 
 
@@ -667,7 +800,7 @@ def _plan_fact(sklad: Sklad, inv: dict, closed: bool) -> str:
     db = sklad.db
     short = inv["total"] - inv["accepted"]
     head = (f"⚠️ Uzum принял не всё: не хватает {short} шт" if short > 0 else "✅ Uzum принял накладную")
-    lines = [head, f"Накладная №{inv['number']}", f"ИП: {inv['account']}", f"Магазин: {inv['shop']}"]
+    lines = [inv_title(inv), head, f"Накладная №{inv['number']}", f"ИП: {inv['account']}", f"Магазин: {inv['shop']}"]
     if inv["doc_id"]:
         d = db.one("SELECT comment FROM docs WHERE id=?", inv["doc_id"])
         lines.append(f"Отгрузка со склада №{inv['doc_id']}" + (f" · {d['comment']}" if d and d["comment"] else ""))
@@ -690,11 +823,25 @@ def _plan_fact(sklad: Sklad, inv: dict, closed: bool) -> str:
     return "\n".join(lines)
 
 
+def _where_text(db, items: list, products: dict) -> str:
+    """For the group: which boxes hold the goods of a new invoice."""
+    if not items:
+        return ""
+    names = {r["sku_id"]: sku_code(r) or r["title"] for r in db.q("SELECT sku_id, title, sku_title, uz_sku FROM uzum_skus")}
+    places = box_places(db, [products.get(i["sku_id"]) for i in items])
+    lines = [f"• {names.get(i['sku_id']) or i['title']}: {i['qty']} шт — {places.get(products.get(i['sku_id'])) or 'в коробках нет'}"
+             for i in items[:20]]
+    if len(items) > 20:
+        lines.append(f"…и ещё {len(items) - 20}")
+    return "\nГде лежит:\n" + "\n".join(lines)
+
+
 def apply_invoices(sklad: Sklad, account: str, rows: list[dict]) -> None:
     """Remember invoices, tie them to our shipments and tell the team when Uzum starts and finishes accepting."""
     db = sklad.db
     with db.tx():
         first = not db.setting(f"invoices_from:{account}")
+        products = {r["sku_id"]: r["product_id"] for r in db.q("SELECT sku_id, product_id FROM uzum_skus")}
         for r in rows:
             old = db.one("SELECT * FROM uzum_invoices WHERE id=?", r["id"])
             # the same supply remembered at the moment it was created here, under another id
@@ -709,19 +856,20 @@ def apply_invoices(sklad: Sklad, account: str, rows: list[dict]) -> None:
             announced = old["announced"] if old else ("old" if r["done"] and (first or not recent) else "")
             act = (old or {}).get("act_state") or 0
             if not old and not first and recent and not r["done"] and not r["canceled"] and not accepting(r):
-                sklad.notify(f"🧾 Новая накладная в Uzum\nНакладная №{r['number']}\nИП: {account}\n"
-                             f"Магазин: {r['shop']}\nВ накладной: {r['total']} шт", "invoice")
+                sklad.notify(f"🧾 {inv_title(r)}\nНовая накладная в Uzum\nНакладная №{r['number']}\nИП: {account}\n"
+                             f"Магазин: {r['shop']}\nВ накладной: {r['total']} шт" + _where_text(db, r["items"] or [], products), "invoice")
                 announced, act = "new", 1  # its act goes to the group
             db.run("INSERT OR REPLACE INTO uzum_invoices(id,account,shop_id,shop,number,status,status_text,created,"
-                   "accepted_at,total,accepted,items,done,canceled,doc_id,announced,slot,stock,raw,act_state,act_tries,act_at) "
-                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   "accepted_at,total,accepted,items,done,canceled,doc_id,announced,slot,stock,raw,act_state,act_tries,act_at,"
+                   "short_state,short_note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    r["id"], account, r["shop_id"], r["shop"], r["number"], r["status"], r["status_text"], r["created"],
                    r["accepted_at"], r["total"], r["accepted"], items, r["done"], r["canceled"],
                    (old or {}).get("doc_id"), announced, r["slot"] if r.get("slot") is not None else (old or {}).get("slot") or 0,
                    r.get("stock") or (old or {}).get("stock") or "", r.get("raw") or (old or {}).get("raw") or "",
-                   act, (old or {}).get("act_tries") or 0, (old or {}).get("act_at") or 0)
+                   act, (old or {}).get("act_tries") or 0, (old or {}).get("act_at") or 0,
+                   (old or {}).get("short_state") or 0, (old or {}).get("short_note") or "")
 
-        products = {r["sku_id"]: r["product_id"] for r in db.q("SELECT sku_id, product_id FROM uzum_skus")}
+        products = {r["sku_id"]: r["product_id"] for r in db.q("SELECT sku_id, product_id FROM uzum_skus")}  # new SKU may be in
         for inv in db.q("SELECT * FROM uzum_invoices WHERE account=? AND doc_id IS NULL AND canceled=0 "
                         "AND announced<>'old' ORDER BY id", account):
             doc_id = _link_invoice(sklad, inv, products)
@@ -740,9 +888,13 @@ def apply_invoices(sklad: Sklad, account: str, rows: list[dict]) -> None:
                 mark = "done"
             elif inv["done"]:
                 sklad.notify(_plan_fact(sklad, inv, closed), "accept")
+                if inv["accepted"] < inv["total"] and not inv["short_state"]:  # a task for the manager
+                    db.run("UPDATE uzum_invoices SET short_state=1 WHERE id=?", inv["id"])
+                    sklad.notify(f"📋 Задание «Недосдача»\n{inv_title(inv)}\nUzum принял {inv['accepted']} из {inv['total']} шт.\n"
+                                 "Менеджер: разберитесь, где товар, и отметьте на сайте: Накладные → Недосдача.", "task")
                 mark = "done"
             elif accepting(inv) and inv["announced"] != "accepting":
-                sklad.notify(f"📥 Uzum начал приёмку\nНакладная №{inv['number']}\nИП: {account}\nМагазин: {inv['shop']}\n"
+                sklad.notify(f"📥 {inv_title(inv)}\nUzum начал приёмку\nНакладная №{inv['number']}\nИП: {account}\nМагазин: {inv['shop']}\n"
                              f"В накладной: {inv['total']} шт", "accept")
                 mark = "accepting"
             else:
@@ -778,11 +930,15 @@ def apply(sklad: Sklad, account: str, rows: list[dict]) -> dict:
                    int(row["fbs_on"]), int(row["dbs_on"]), pid, now())
             image = row.get("image", "")
             db.run("UPDATE uzum_skus SET image=?, barcode=?, sku_title=?, product_title=?, listed=?, uz_product=?, "
-                   "uz_sku=?, sold30=?, sold60=?, price30=?, comm30=?, log30=? WHERE sku_id=?", picture(image),
+                   "uz_sku=?, sold30=?, sold60=?, price30=?, comm30=?, log30=?, rev30=?, rev60=? WHERE sku_id=?", picture(image),
                    row["barcode"], row.get("sku_title", ""), row.get("product_title", ""), row.get("listed", 0),
                    row.get("uz_product"), row.get("uz_sku", ""), (before or {}).get("sold30"),
                    (before or {}).get("sold60") or 0, (before or {}).get("price30") or 0,
-                   (before or {}).get("comm30") or 0, (before or {}).get("log30") or 0, row["sku_id"])
+                   (before or {}).get("comm30") or 0, (before or {}).get("log30") or 0,
+                   (before or {}).get("rev30") or 0, (before or {}).get("rev60") or 0, row["sku_id"])
+            db.run("UPDATE uzum_skus SET returned=?, missing=?, defected=?, pending=?, paid_amount=?, paid_price=?, pstorage=? "
+                   "WHERE sku_id=?", row.get("returned", 0), row.get("missing", 0), row.get("defected", 0), row.get("pending", 0),
+                   row.get("paid_amount", 0), row.get("paid_price", 0), row.get("pstorage", 0), row["sku_id"])
             db.run("UPDATE uzum_skus SET card_price=?, card_comm=?, card_comm_min=?, category=?, sold_all=? WHERE sku_id=?",
                    row.get("card_price", 0), row.get("card_comm", 0), row.get("card_comm_min", 0),
                    row.get("category", ""), row.get("sold_all", 0), row["sku_id"])
@@ -979,6 +1135,11 @@ class UzumSync:
                     Money(self.sklad).early_warning()
                 except Exception:
                     log.exception("early warning failed")
+                try:  # once a day: what is worth taking to which shop; only a suggestion
+                    from .plan import daily_notice
+                    daily_notice(self.sklad)
+                except Exception:
+                    log.exception("auto-plan failed")
             self.sklad.db.set_setting("uzum_error", "; ".join(errors))
             return {**total, "errors": errors}
 

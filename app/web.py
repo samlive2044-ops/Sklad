@@ -20,8 +20,9 @@ from aiogram.utils.web_app import safe_parse_webapp_init_data
 from . import excel
 from .money import Money
 from .core import (CHANNELS, TOPICS, ROLE_NAMES, STATUS_NAMES, TYPES, Forbidden, Sklad, SkladError, as_int, need, today)
-from .uzum import invoice_facts, invoice_list
+from .uzum import close_shortage, invoice_facts, invoice_list, lost_goods, paid_storage, shortages
 from .cabinet import NOT_SET, CabinetError
+from . import plan, vision
 from .tenants import CURRENT, Ctx, Live, MAIN, Tenants
 
 log = logging.getLogger("web")
@@ -339,7 +340,8 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
             "user": {"id": u["id"], "name": u["name"], "role": u["role"], "role_name": ROLE_NAMES[u["role"]]},
             "warehouses": sklad.warehouses(), "types": TYPES, "statuses": STATUS_NAMES, "channels": CHANNELS,
             "today": today(), "lang": u.get("lang") or "", "bot": bot_name, "uzum": bool(uzum and uzum.enabled),
-            "client": CURRENT.get().name, "admin": CURRENT.get().slug == MAIN and u["role"] == "owner"})
+            "client": CURRENT.get().name, "admin": CURRENT.get().slug == MAIN and u["role"] == "owner",
+            "vision": vision.enabled()})
 
     async def language(request):
         sklad.set_lang(request["user"], (await body(request)).get("lang"))
@@ -374,8 +376,35 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
         done = sklad.returns_done(u)
         for d in done:
             d["actions"] = []
+            hide_money(u, d)
         return web.json_response({"waiting": sklad.waiting_returns(u), "done": done,
-                                  "skipped": sklad.skipped_returns(u), "utilized": sklad.utilized_returns(u)})
+                                  "skipped": sklad.skipped_returns(u), "utilized": sklad.utilized_returns(u),
+                                  "sorting": sklad.sorting_returns(u), "here": sklad.utilized_here(u)})
+
+    async def return_utilize(request):
+        data = await body(request)
+        return web.json_response(sklad.utilize_return(request["user"], data.get("id"), bool(data.get("keep"))))
+
+    async def return_act(request):
+        need(request["user"], 1)
+        form = await request.post()
+        upload = form.get("file")
+        if not isinstance(upload, web.FileField):
+            raise SkladError("Выберите фото акта")
+        content = upload.file.read()
+        kinds = {b"\xff\xd8\xff": "jpg", b"\x89PNG": "png", b"RIFF": "webp"}
+        ext = next((e for magic, e in kinds.items() if content.startswith(magic)), None)
+        if ext == "webp" and content[8:12] != b"WEBP":
+            ext = None
+        if not ext or len(content) > 6 * 1024 * 1024:
+            raise SkladError("Нужно фото JPG, PNG или WEBP до 6 МБ")
+        name = f"{secrets.token_hex(16)}.{ext}"
+        photos.mkdir(parents=True, exist_ok=True)
+        (photos / name).write_bytes(content)
+        return web.json_response(sklad.set_return_act(request["user"], form.get("id"), name))
+
+    async def return_act_ok(request):
+        return web.json_response(sklad.approve_return_act(request["user"], (await body(request)).get("id")))
 
     async def return_state(request):
         data = await body(request)
@@ -630,11 +659,22 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
                 found[r["id"]] = thumb_file(url).read_bytes()
         return found
 
+    def hide_money(u: dict, d: dict) -> dict:
+        """Prices of a batch (yuan, rates, cargo, cost) are the owner's."""
+        if u["role"] != "owner":
+            for key in ("rate_cny", "rate_usd", "cargo_usd"):
+                d.pop(key, None)
+            for line in d.get("lines") or []:
+                for key in ("price_cny", "cargo_usd", "cost"):
+                    line.pop(key, None)
+        return d
+
     async def docs(request):
         u = request["user"]
         items = sklad.docs(u, open_only=request.query.get("open") == "1")
         for d in items:
             d["actions"] = sklad.actions(u, d)
+            hide_money(u, d)
         return web.json_response({"docs": items})
 
     async def rates(request):
@@ -648,6 +688,66 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
     async def price_save(request):
         data = await body(request)
         return web.json_response({"price": sklad.set_price(request["user"], list(data.get("ids") or [])[:5000], data.get("price"))})
+
+    async def lost(request):
+        return web.json_response({"lost": lost_goods(sklad, request["user"]), "paid": paid_storage(sklad, request["user"])})
+
+    async def autoplan(request):
+        return web.json_response(plan.build(sklad, request["user"]))
+
+    async def autoplan_settings(request):
+        return web.json_response(plan.save_settings(sklad, request["user"], await body(request)))
+
+    async def shortage_list(request):
+        return web.json_response({"items": shortages(sklad, request["user"])})
+
+    async def shortage_close(request):
+        data = await body(request)
+        return web.json_response(close_shortage(sklad, request["user"], data.get("id"), data.get("note")))
+
+    async def batch_save(request):
+        data = await body(request)
+        return web.json_response(sklad.set_batch(request["user"], data.get("id"), data))
+
+    async def batches(request):
+        return web.json_response({"batches": sklad.batches(request["user"], request.query.get("product"))})
+
+    async def supply_read(request):
+        need(request["user"], 2)
+        form = await request.post()
+        upload = form.get("file")
+        if not isinstance(upload, web.FileField):
+            raise SkladError("Выберите скриншот")
+        content = upload.file.read()
+        kinds = {b"\xff\xd8\xff": "image/jpeg", b"\x89PNG": "image/png", b"RIFF": "image/webp"}
+        mime = next((m for magic, m in kinds.items() if content.startswith(magic)), None)
+        if mime == "image/webp" and content[8:12] != b"WEBP":
+            mime = None
+        if not mime or len(content) > 6 * 1024 * 1024:
+            raise SkladError("Нужен скриншот JPG, PNG или WEBP до 6 МБ")
+        return web.json_response({"items": await vision.read_order(content, mime)})
+
+    async def helper(request):
+        u = request["user"]
+        need(u, 1)
+        data = await body(request)
+        count_key = f"help:{u['id']}:{today()}"
+        used = int(sklad.db.setting(count_key) or 0)
+        if used >= vision.HELP_LIMIT:
+            raise SkladError(f"На сегодня вопросов больше нет (лимит {vision.HELP_LIMIT}). Спросите владельца.")
+        pages = {str(k)[:20]: str(v)[:40] for k, v in list((data.get("pages") or {}).items())[:20]} if isinstance(data.get("pages"), dict) else {}
+        sklad.db.set_setting(count_key, str(used + 1))
+        try:
+            answer = await vision.ask(data.get("question"), data.get("selected"), str(data.get("page") or "")[:20],
+                                      "uz" if data.get("lang") == "uz" else "ru", pages)
+        except Exception:
+            sklad.db.set_setting(count_key, str(max(int(sklad.db.setting(count_key) or 1) - 1, 0)))
+            raise
+        return web.json_response(answer)
+
+    async def seasonal_save(request):
+        data = await body(request)
+        return web.json_response({"seasonal": money.set_seasonal(request["user"], data.get("id"), data.get("on"))})
 
     async def comm_save(request):
         data = await body(request)
@@ -707,11 +807,11 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
         return web.json_response({"ok": True})
 
     async def doc_create(request):
-        return web.json_response(sklad.create_doc(request["user"], await body(request)))
+        return web.json_response(hide_money(request["user"], sklad.create_doc(request["user"], await body(request))))
 
     async def doc_act(request):
         data = await body(request)
-        return web.json_response(sklad.act(request["user"], data["id"], data["action"], data))
+        return web.json_response(hide_money(request["user"], sklad.act(request["user"], data["id"], data["action"], data)))
 
     async def warehouse_save(request):
         data = await body(request)
@@ -806,7 +906,7 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
         web.get("/api/boxes", box_list), web.get("/api/box", box_one), web.post("/api/boxes", box_add),
         web.post("/api/box/place", box_place), web.post("/api/box/disband", box_disband), web.post("/api/box/item", box_item), web.get("/api/pick", pick),
         web.get("/api/qr", qr),
-        web.get("/api/rates", rates), web.post("/api/rates", rates_save), web.post("/api/cost", cost_save), web.post("/api/price", price_save), web.post("/api/comm", comm_save),
+        web.get("/api/rates", rates), web.post("/api/rates", rates_save), web.post("/api/cost", cost_save), web.post("/api/price", price_save), web.post("/api/seasonal", seasonal_save), web.post("/api/batch", batch_save), web.get("/api/batches", batches), web.post("/api/supply/read", supply_read), web.get("/api/shortages", shortage_list), web.get("/api/autoplan", autoplan), web.get("/api/lost", lost), web.post("/api/help", helper), web.post("/api/autoplan/settings", autoplan_settings), web.post("/api/shortage/close", shortage_close), web.post("/api/comm", comm_save),
         web.get("/static/i18n.js", page("i18n.js", "application/javascript")), web.get("/static/uz.js", dictionary),
         web.post("/api/lang", language), web.post("/api/card-name", card_name),
         web.get("/sw.js", page("sw.js", "application/javascript")), web.get("/photo/{name}", photo),
@@ -838,7 +938,7 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
         web.post("/api/doc/act", doc_act), web.get("/api/product", product_card),
         web.post("/api/product", product_save), web.post("/api/product/archive", product_archive),
         web.post("/api/cell", cell), web.post("/api/uzum", uzum_sync),
-        web.get("/api/returns", returns), web.post("/api/returns/accept", return_accept),
+        web.get("/api/returns", returns), web.post("/api/returns/accept", return_accept), web.post("/api/returns/utilize", return_utilize), web.post("/api/returns/act", return_act), web.post("/api/returns/act-ok", return_act_ok),
         web.post("/api/returns/hide", return_hide),
         web.post("/api/returns/state", return_state), web.post("/api/warehouse", warehouse_save),
         web.get("/api/staff", staff), web.post("/api/staff", staff_save), web.post("/api/invite", invite),
