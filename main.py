@@ -87,7 +87,7 @@ async def run():
     bot = dp = None
     bot_name = ""
     if token:
-        bot, dp = build_bot(Live("sklad"), token, public_url, owner_id, data_dir, Live("uzum"), VERSION, tenants)
+        bot, dp = build_bot(Live("sklad"), token, public_url, owner_id, data_dir, Live("uzum"), VERSION, tenants, Live("cabinet"))
         bot_name = (await bot.get_me()).username
     else:
         log.warning("BOT_TOKEN не задан: работает только сайт, без уведомлений в Telegram")

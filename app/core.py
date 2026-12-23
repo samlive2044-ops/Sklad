@@ -49,12 +49,13 @@ class Forbidden(SkladError):
     pass
 
 
-VERSION = "7.3"  # shown by /start and on the supplies screen: one screenshot says what is deployed
+VERSION = "7.4"  # shown by /start and on the supplies screen: one screenshot says what is deployed
 
 
 # topics of the warehouse group, in the order they are created; the key is the kind of a notification
 TOPICS = (("stock", "📦 Остатки"), ("transit", "🚚 Поставки в пути"), ("invoice", "🧾 Накладные"),
-          ("accept", "📥 Приёмка Uzum"), ("return", "↩️ Возвраты"), ("task", "📋 Задания"))
+          ("accept", "📥 Приёмка Uzum"), ("return", "↩️ Возвраты"), ("task", "📋 Задания"),
+          ("burn", "🔥 Сгорающие накладные"))
 
 
 def now() -> int:
@@ -88,6 +89,17 @@ def clean(value, limit: int = 200) -> str:
 def need(user: dict, rank: int):
     if not user or not user.get("active") or RANK.get(user.get("role"), 0) < rank:
         raise Forbidden("Недостаточно прав")
+
+
+def is_boss(user: dict) -> bool:
+    """The owner and the manager. The manager has the same rank as the senior, so the role itself is checked."""
+    return bool(user) and user.get("role") in ("owner", "manager")
+
+
+def need_boss(user: dict):
+    need(user, 2)
+    if not is_boss(user):
+        raise Forbidden("Это делает владелец или менеджер")
 
 
 def money_value(value, what: str) -> float:
@@ -256,9 +268,11 @@ class Sklad(Boxes):
     def event(self, user_id, doc_id, text: str):
         self.db.run("INSERT INTO events(at,user_id,doc_id,text) VALUES(?,?,?,?)", now(), user_id, doc_id, text)
 
-    def notify(self, text: str, kind: str = ""):
-        """kind: the topic of the group (see TOPICS); "" goes to the common chat."""
-        self.db.run("INSERT INTO outbox(at,text,kind) VALUES(?,?,?)", now(), text, kind)
+    def notify(self, text: str, kind: str = "", **opts):
+        """kind: the topic of the group (see TOPICS); "" goes to the common chat.
+        opts for the bot: buttons (rows of {text, data | start}), pin, mention (tag the staff)."""
+        self.db.run("INSERT INTO outbox(at,text,kind,opts) VALUES(?,?,?,?)", now(), text, kind,
+                    json.dumps(opts, ensure_ascii=False) if opts else "")
 
     # ---------------------------------------------------------------- warehouses and products
     def warehouses(self) -> list[dict]:
@@ -328,12 +342,24 @@ class Sklad(Boxes):
         self.db.run("UPDATE docs SET cargo_usd=?, rate_cny=?, rate_usd=? WHERE id=?",
                     pick("cargo_usd", "Карго"), pick("rate_cny", "Курс юаня"), pick("rate_usd", "Курс доллара"), doc_id)
 
-    def _batch_cost(self, doc_id: int):
+    def _pieces(self, doc_id: int) -> int:
+        """Pieces the money of a batch is divided by: ordered while it is on the way, really arrived after that."""
+        return self.db.one("SELECT COALESCE(SUM(COALESCE(done_qty,qty)+COALESCE(defect_qty,0)),0) n FROM doc_lines "
+                           "WHERE doc_id=?", doc_id)["n"]
+
+    def batch_prices(self, doc_id: int):
+        """The yuan are typed for the whole batch: one piece = the sum / pieces."""
+        total, pieces = self.db.one("SELECT total_cny FROM docs WHERE id=?", doc_id)["total_cny"], self._pieces(doc_id)
+        if total and pieces:
+            self.db.run("UPDATE doc_lines SET price_cny=? WHERE doc_id=?", round(total / pieces, 6), doc_id)
+
+    def batch_cost(self, doc_id: int):
         """Cost of one piece of this batch = yuan price x yuan rate + cargo of the batch / its pieces x dollar rate.
         The product takes the cost of its latest received batch."""
+        self.batch_prices(doc_id)
         d = self.db.one("SELECT rate_cny, rate_usd, cargo_usd FROM docs WHERE id=?", doc_id)
-        lines = self.db.q("SELECT id, product_id, qty, price_cny, done_qty, defect_qty FROM doc_lines WHERE doc_id=?", doc_id)
-        pieces = sum((l["done_qty"] if l["done_qty"] is not None else l["qty"]) + (l["defect_qty"] or 0) for l in lines)
+        lines = self.db.q("SELECT id, product_id, price_cny FROM doc_lines WHERE doc_id=?", doc_id)
+        pieces = self._pieces(doc_id)
         per = (d["cargo_usd"] or 0) / pieces if pieces else 0
         for l in lines:
             if not l["price_cny"]:
@@ -355,18 +381,18 @@ class Sklad(Boxes):
                 raise SkladError("Это не партия товара")
             self._batch_money(d["id"], data)
             if d["status"] == "received":
-                self._batch_cost(d["id"])
+                self.batch_cost(d["id"])
             return self.doc(d["id"])
 
     def batches(self, user: dict, pid) -> list[dict]:
         need(user, 3)
         pid = self.product(pid)["id"]
-        rows = self.db.q("SELECT d.id doc, d.status, d.created_at, d.rate_cny, d.rate_usd, "
+        rows = self.db.q("SELECT d.id doc, d.status, d.created_at, d.batch_no, d.rate_cny, d.rate_usd, "
                          "l.qty, l.done_qty, l.defect_qty, l.price_cny, l.cargo_usd, l.cost FROM doc_lines l JOIN docs d ON d.id=l.doc_id "
                          "WHERE d.type='supply' AND d.status<>'canceled' AND l.product_id=? AND (l.price_cny>0 OR l.cost>0) "
                          "ORDER BY d.id", pid)
         for n, r in enumerate(rows, 1):
-            r["number"] = n
+            r["number"] = r.pop("batch_no") or n
         return rows
 
     # ---------------------------------------------------------------- cost price in yuan and dollars
@@ -632,7 +658,7 @@ class Sklad(Boxes):
                 "sold60": (uzum[pid]["sold60"] or 0) if pid in uzum else 0,
                 "sold_all": (uzum[pid]["sold_all"] or 0) if pid in uzum else 0,
                 **names(pid),
-                "category": p["category"], "min_qty": p["min_qty"], "cell": ", ".join(cells.get(pid, [])),
+                "category": p["category"], "min_qty": p["min_qty"], "per_box": p["per_box"] or 0, "cell": ", ".join(cells.get(pid, [])),
                 "places": ", ".join(places.get(pid, [])),
                 "good": have, "reserve": res, "available": have - res, "inbound": coming,
                 "outbound": leaving.get(pid, 0), "defect": bad.get(pid, 0),
@@ -700,7 +726,7 @@ class Sklad(Boxes):
         return {"product": p, "places": places, "history": history, "uzum": uzum, "boxes": boxes}
 
     # ---------------------------------------------------------------- operations
-    def _move(self, doc_id: int, pid: int, wid: int, qty: int, user: dict, bucket: str = "good"):
+    def move(self, doc_id: int, pid: int, wid: int, qty: int, user: dict, bucket: str = "good"):
         if not qty:
             return
         if qty < 0 and self.balance(pid, wid, bucket) + qty < 0:
@@ -794,7 +820,7 @@ class Sklad(Boxes):
             raw = data.get("lines") or []
             if not isinstance(raw, list) or not raw or len(raw) > 2000:
                 raise SkladError("Добавьте хотя бы один товар")
-            boss = RANK.get(user["role"], 0) >= 3
+            boss = is_boss(user)
             yuan: dict[int, float] = {}  # product -> price of one piece in yuan, a supply only
             lines, seen = [], set()
             for item in raw:
@@ -851,8 +877,8 @@ class Sklad(Boxes):
                 if kind == "return":
                     self.db.run("UPDATE doc_lines SET cost=(SELECT cost FROM products WHERE id=?) WHERE doc_id=? "
                                 "AND product_id=?", pid, doc_id, pid)
-                    self._move(doc_id, pid, wid, qty, user)
-                    self._move(doc_id, pid, wid, defect, user, "defect")
+                    self.move(doc_id, pid, wid, qty, user)
+                    self.move(doc_id, pid, wid, defect, user, "defect")
 
             d = self.doc(doc_id)
             self.event(user["id"], doc_id, f"{self.title(d)}: создано")
@@ -912,7 +938,7 @@ class Sklad(Boxes):
             moves = self.db.q("SELECT product_id, warehouse_id, bucket, SUM(qty) n FROM moves WHERE doc_id=? "
                               "GROUP BY product_id, warehouse_id, bucket ORDER BY SUM(qty)", d["id"])
             for m in moves:  # raises if the goods have already left the warehouse
-                self._move(d["id"], m["product_id"], m["warehouse_id"], -m["n"], user, m["bucket"])
+                self.move(d["id"], m["product_id"], m["warehouse_id"], -m["n"], user, m["bucket"])
             self.db.run("UPDATE uzum_invoices SET doc_id=NULL WHERE doc_id=?", d["id"])
             self.db.run("UPDATE uzum_returns SET doc_id=NULL, work='' WHERE doc_id=?", d["id"])
             self.db.run("UPDATE docs SET status='canceled', client_key=NULL, updated_at=?, updated_by=? WHERE id=?",
@@ -939,7 +965,7 @@ class Sklad(Boxes):
                 status = "canceled"
                 if d["status"] == "sent":  # goods come back to the warehouse they left
                     for l in d["lines"]:
-                        self._move(d["id"], l["product_id"], wid, l["qty"], user)
+                        self.move(d["id"], l["product_id"], wid, l["qty"], user)
                     self.db.run("UPDATE uzum_invoices SET doc_id=NULL WHERE doc_id=?", d["id"])
                 message = f"✖️ {self.title(d)} отменена ({who})"
             elif kind == "supply" and action == "send":
@@ -947,7 +973,7 @@ class Sklad(Boxes):
                 message = f"🚚 {self.title(d)} выехала, товар в пути\n{self._summary(d)}"
             elif kind == "supply" and action == "receive":
                 status = "received"
-                if RANK.get(user["role"], 0) >= 3 and any(data.get(k) not in (None, "") for k in ("cargo_usd", "rate_cny", "rate_usd")):
+                if is_boss(user) and any(data.get(k) not in (None, "") for k in ("cargo_usd", "rate_cny", "rate_usd")):
                     self._batch_money(d["id"], data)
                 got = {int(x["line_id"]): x for x in data.get("lines") or []}
                 notes, rest = [], []
@@ -955,8 +981,8 @@ class Sklad(Boxes):
                     x = got.get(l["id"], {})
                     good = as_int(x.get("done_qty", l["qty"]), l["name"])
                     bad = as_int(x.get("defect_qty", 0) or 0, l["name"])
-                    self._move(d["id"], l["product_id"], wid, good, user)
-                    self._move(d["id"], l["product_id"], wid, bad, user, "defect")
+                    self.move(d["id"], l["product_id"], wid, good, user)
+                    self.move(d["id"], l["product_id"], wid, bad, user, "defect")
                     self.db.run("UPDATE doc_lines SET done_qty=?, defect_qty=? WHERE id=?", good, bad, l["id"])
                     price = self.db.one("SELECT price FROM doc_lines WHERE id=?", l["id"])["price"]
                     if price and good:  # cost price is the price of the latest purchase
@@ -976,8 +1002,13 @@ class Sklad(Boxes):
                         "INSERT INTO docs(type,status,warehouse_id,party,eta,comment,created_by,created_at,updated_at,updated_by) "
                         "VALUES('supply','transit',?,?,?,?,?,?,?,?)",
                         wid, d["party"], "", f"Остаток поставки №{d['id']}", user["id"], now(), now(), user["id"])
-                    self.db.run("UPDATE docs SET rate_cny=(SELECT rate_cny FROM docs WHERE id=?), "
-                                "rate_usd=(SELECT rate_usd FROM docs WHERE id=?) WHERE id=?", d["id"], d["id"], new_id)
+                    # the rest is the same batch: its part of the yuan goes with it, the cargo is typed when it comes
+                    ordered = sum(l["qty"] for l in d["lines"])
+                    paid = self.db.one("SELECT total_cny FROM docs WHERE id=?", d["id"])["total_cny"] or 0
+                    part = round(paid * sum(r[1] for r in rest) / ordered, 4) if ordered else 0
+                    self.db.run("UPDATE docs SET rate_cny=?, rate_usd=?, total_cny=?, card=?, batch_no=?, ordered=?, shot=? WHERE id=?",
+                                d["rate_cny"], d["rate_usd"], part, d["card"], d["batch_no"], d["ordered"], d["shot"], new_id)
+                    self.db.run("UPDATE docs SET total_cny=? WHERE id=?", round(paid - part, 4), d["id"])
                     for pid, qty, cny in rest:
                         self.db.run("INSERT INTO doc_lines(doc_id,product_id,qty,price_cny) VALUES(?,?,?,?)", new_id, pid, qty, cny)
                     notes.append(f"Недостающее остаётся в пути: поставка №{new_id}")
@@ -986,7 +1017,7 @@ class Sklad(Boxes):
                 status = "sent"
                 for l in d["lines"]:
                     self._check_free(l["product_id"], wid, l["qty"], except_doc=d["id"])
-                    self._move(d["id"], l["product_id"], wid, -l["qty"], user)
+                    self.move(d["id"], l["product_id"], wid, -l["qty"], user)
                     self.db.run("UPDATE doc_lines SET cost=(SELECT cost FROM products WHERE id=?) WHERE id=?",
                                 l["product_id"], l["id"])
                 where = CHANNELS.get(d["channel"]) if kind == "ship" else d["to_warehouse"]
@@ -998,28 +1029,29 @@ class Sklad(Boxes):
             elif kind == "transfer" and action == "receive":
                 status = "done"
                 for l in d["lines"]:
-                    self._move(d["id"], l["product_id"], d["to_warehouse_id"], l["qty"], user)
+                    self.move(d["id"], l["product_id"], d["to_warehouse_id"], l["qty"], user)
                 message = f"✅ {self.title(d)} принято на склад «{d['to_warehouse']}» ({who})"
             elif kind == "writeoff" and action == "approve":
                 status = "done"
                 for l in d["lines"]:
                     if l["bucket"] == "good":
                         self._check_free(l["product_id"], wid, l["qty"])
-                    self._move(d["id"], l["product_id"], wid, -l["qty"], user, l["bucket"])
+                    self.move(d["id"], l["product_id"], wid, -l["qty"], user, l["bucket"])
                 message = f"🗑 {self.title(d)} подтверждено ({who})\n{self._summary(d)}"
             else:  # count approve
                 status = "done"
                 diff = []
                 for l in d["lines"]:
                     delta = l["qty"] - l["done_qty"]  # relative to what was on the books while counting
-                    self._move(d["id"], l["product_id"], wid, delta, user)
+                    self.move(d["id"], l["product_id"], wid, delta, user)
                     if delta:
                         diff.append(f"• {l['name']}: {delta:+d}")
                 message = f"🔎 {self.title(d)} подтверждён, склад «{d['warehouse']}»\n" + ("\n".join(diff[:15]) if diff else "Расхождений нет")
 
             self.db.run("UPDATE docs SET status=?, updated_at=?, updated_by=? WHERE id=?", status, now(), user["id"], d["id"])
             if kind == "supply" and action == "receive":
-                self._batch_cost(d["id"])
+                self.db.run("UPDATE docs SET arrived_at=? WHERE id=? AND COALESCE(arrived_at,'')=''", today(), d["id"])
+                self.batch_cost(d["id"])
             self.event(user["id"], d["id"], f"{self.title(d)}: {STATUS_NAMES[status].lower()}")
             self.notify(message, "stock")
             self._low_alerts(before)
@@ -1204,7 +1236,7 @@ class Sklad(Boxes):
             "outbound": sum(r["outbound"] for r in rows), "defect": sum(r["defect"] for r in rows),
             "low": sum(r["low"] for r in rows), "zero": sum(r["good"] <= 0 for r in rows),
             "fbo": sum(r["fbo"] for r in rows), "oversold": sum(r["oversold"] for r in rows),
-            "tasks": len(tasks), "warehouses": len(self.warehouses()),
+            "tasks": len(tasks) + self.db.one("SELECT COUNT(*) n FROM uzum_invoices WHERE short_state=1")["n"], "warehouses": len(self.warehouses()),
             "overdue": sum(1 for d in tasks if d["type"] == "supply" and d["eta"] and d["eta"] < today()),
         }
         if user["role"] == "owner":

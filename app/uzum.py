@@ -13,7 +13,7 @@ from datetime import datetime
 
 import aiohttp
 
-from .core import TZ, VERSION, Sklad, SkladError, as_int, clean, day, need, now, picture, sku_code, today
+from .core import TZ, VERSION, Sklad, SkladError, as_id, as_int, clean, day, need, now, picture, sku_code, today
 
 BASE = "https://api-seller.uzum.uz/api/seller-openapi"
 log = logging.getLogger("uzum")
@@ -639,8 +639,8 @@ def inv_title(inv) -> str:
 
 
 def shortages(sklad: Sklad, user: dict) -> list[dict]:
-    """Invoices Uzum accepted short: a task for the manager until somebody looks into it."""
-    need(user, 2)
+    """Invoices Uzum accepted short: a task until the reason is written and somebody responsible closes it."""
+    need(user, 1)
     db = sklad.db
     names = {r["sku_id"]: sku_code(r) or r["title"] for r in db.q("SELECT sku_id, title, sku_title, uz_sku FROM uzum_skus")}
     out = []
@@ -648,21 +648,39 @@ def shortages(sklad: Sklad, user: dict) -> list[dict]:
         items = [{"name": names.get(i["sku_id"]) or i["title"], "qty": i["qty"], "accepted": i["accepted"]}
                  for i in json.loads(r["items"] or "[]") if i["accepted"] < i["qty"]]
         out.append({"id": r["id"], "title": inv_title(r), "account": r["account"], "shop": r["shop"], "number": r["number"],
-                    "total": r["total"], "accepted": r["accepted"], "doc_id": r["doc_id"], "items": items})
+                    "total": r["total"], "accepted": r["accepted"], "doc_id": r["doc_id"], "note": r["short_note"] or "", "items": items})
     return out
+
+
+def explain_shortage(sklad: Sklad, user: dict, inv_id, note) -> dict:
+    """Any employee writes why pieces are missing. The task stays open until it is closed."""
+    need(user, 1)
+    db, note = sklad.db, clean(note, 300)
+    if len(note) < 3:
+        raise SkladError("Напишите причину недосдачи")
+    with db.tx():
+        r = db.one("SELECT * FROM uzum_invoices WHERE id=? AND short_state=1", as_id(inv_id, "Накладная"))
+        if not r:
+            raise SkladError("Это задание уже закрыто")
+        db.run("UPDATE uzum_invoices SET short_note=? WHERE id=?", f"{user['name']}: {note}", r["id"])
+        sklad.event(user["id"], r["doc_id"], f"Причина недосдачи по накладной №{r['number']}: {note}")
+        sklad.notify(f"💬 Причина недосдачи\n{inv_title(r)}\n{user['name']}: {note}\nЗадание закроет менеджер, старший или владелец.", "task")
+    return {"ok": True}
 
 
 def close_shortage(sklad: Sklad, user: dict, inv_id, note) -> dict:
     need(user, 2)
     db = sklad.db
     with db.tx():
-        r = db.one("SELECT * FROM uzum_invoices WHERE id=? AND short_state=1", as_int(inv_id, "Накладная"))
+        r = db.one("SELECT * FROM uzum_invoices WHERE id=? AND short_state=1", as_id(inv_id, "Накладная"))
         if not r:
             raise SkladError("Это задание уже закрыто")
-        note = " ".join(str(note or "").split())[:300]
+        note = clean(note, 300) or r["short_note"] or ""
+        if len(note) < 3:
+            raise SkladError("Сначала напишите причину: без неё задание не закрывается")
         db.run("UPDATE uzum_invoices SET short_state=2, short_note=? WHERE id=?", note, r["id"])
-        sklad.event(user["id"], r["doc_id"], f"Недосдача по накладной №{r['number']} разобрана: {note or 'без комментария'}")
-        sklad.notify(f"✅ Недосдача разобрана\n{inv_title(r)}\n{user['name']}: {note or 'без комментария'}", "task")
+        sklad.event(user["id"], r["doc_id"], f"Недосдача по накладной №{r['number']} разобрана: {note}")
+        sklad.notify(f"✅ Недосдача разобрана\n{inv_title(r)}\nПричина: {note}\nЗакрыл: {user['name']}", "task")
     return {"ok": True}
 
 
@@ -706,7 +724,7 @@ def paid_storage(sklad: Sklad, user: dict) -> list[dict]:
     need(user, 2)
     out = []
     for s in sklad.db.q("SELECT * FROM uzum_skus WHERE pstorage=1 OR paid_amount>0 ORDER BY paid_amount DESC, fbo DESC"):
-        day_cost = (s["paid_price"] or 0) * (s["fbo"] or 0)
+        day_cost = s["paid_amount"] or 0  # Uzum gives the sum of one day for all pieces of the SKU
         out.append({"sku_id": s["sku_id"], "account": s["account"], "shop": s["shop"] or "", "card": s["uz_title"] or "",
                     "name": sku_code(s) or s["title"], "fbo": s["fbo"] or 0, "sold30": s["sold30"] or 0,
                     "amount": s["paid_amount"] or 0, "price": s["paid_price"] or 0, "day": day_cost, "month": day_cost * 30})
@@ -719,6 +737,7 @@ def invoice_list(sklad: Sklad, user: dict, limit: int = 300) -> list[dict]:
     db = sklad.db
     skus = {r["sku_id"]: r for r in db.q("SELECT sku_id, title, sku_title, uz_sku, barcode, image, product_id FROM uzum_skus")}
     places = box_places(db)
+    per_box = {r["id"]: r["per_box"] for r in db.q("SELECT id, per_box FROM products WHERE per_box>0")}
     out, finished = [], 0
     for r in db.q("SELECT * FROM uzum_invoices ORDER BY created DESC, id DESC"):
         if date_passed(r):
@@ -734,12 +753,13 @@ def invoice_list(sklad: Sklad, user: dict, limit: int = 300) -> list[dict]:
                           "title": sku.get("title") or i["title"],
                           "barcode": sku.get("barcode") or "", "image": picture(sku.get("image")),
                           "qty": i["qty"], "accepted": i["accepted"], "sku_id": i["sku_id"],
-                          "boxes": places.get(sku.get("product_id")) or ""})
+                          "boxes": places.get(sku.get("product_id")) or "",
+                          "product_id": sku.get("product_id"), "per_box": per_box.get(sku.get("product_id")) or 0})
         note = db.one("SELECT comment FROM docs WHERE id=?", r["doc_id"]) if r["doc_id"] else None
         out.append({k: r[k] for k in ("id", "account", "shop", "number", "status_text", "created", "accepted_at",
                                       "total", "accepted", "doc_id", "shop_id", "slot", "stock")}
                    | {"state": invoice_state(r), "items": items, "doc_note": (note or {}).get("comment") or "",
-                      "title": inv_title(r)})
+                      "title": inv_title(r), "made_by": r["made_by"] or "", "auto": r["auto"] or 0})
     return out
 
 
@@ -778,6 +798,33 @@ def _link_invoice(sklad: Sklad, inv: dict, products: dict) -> int | None:
                 covered[pid] = covered.get(pid, 0) + item["qty"]
         if any(covered.get(pid, 0) < ours[pid] for pid in common):
             return d["id"]
+    return None
+
+
+def _settle(sklad: Sklad, inv: dict, products: dict) -> int | None:
+    """Uzum accepted an invoice made here, but nobody pressed «Машина уехала»: the goods are written off now.
+    Not done if the shelf was counted after the trip (the count already knows) or does not hold the goods."""
+    db = sklad.db
+    if not inv["made_by"]:
+        return None
+    lines: dict[int, int] = {}
+    for i in json.loads(inv["items"] or "[]"):
+        lines[products.get(i["sku_id"])] = lines.get(products.get(i["sku_id"]), 0) + i["qty"]
+    lines = {pid: qty for pid, qty in lines.items() if qty}
+    if not lines or None in lines:
+        return None
+    marks = ",".join("?" * len(lines))
+    if db.one(f"SELECT 1 FROM docs d JOIN doc_lines l ON l.doc_id=d.id WHERE d.type='count' AND d.status='done' "
+              f"AND d.updated_at>=? AND l.product_id IN ({marks})", inv["slot"] or 0, *lines):
+        return None
+    for w in sklad.warehouses():
+        if all(sklad.balance(pid, w["id"]) - sklad.reserved(pid, w["id"]) >= qty for pid, qty in lines.items()):
+            robot = {"id": None, "name": "Система", "role": "owner", "active": 1}
+            doc = sklad.create_doc(robot, {"type": "ship", "warehouse_id": w["id"], "channel": "uzum", "sent": True,
+                                           "comment": f"Накладная №{inv['number']}", "client_key": f"inv-{inv['id']}",
+                                           "lines": [{"product_id": pid, "qty": qty} for pid, qty in lines.items()]})["id"]
+            db.run("UPDATE uzum_invoices SET doc_id=? WHERE id=?", doc, inv["id"])
+            return doc
     return None
 
 
@@ -868,6 +915,9 @@ def apply_invoices(sklad: Sklad, account: str, rows: list[dict]) -> None:
                    r.get("stock") or (old or {}).get("stock") or "", r.get("raw") or (old or {}).get("raw") or "",
                    act, (old or {}).get("act_tries") or 0, (old or {}).get("act_at") or 0,
                    (old or {}).get("short_state") or 0, (old or {}).get("short_note") or "")
+            if old:
+                db.run("UPDATE uzum_invoices SET made_by=?, auto=?, burn=?, burn_day=? WHERE id=?", old["made_by"] or "",
+                       old["auto"] or 0, old["burn"] or "", old["burn_day"] or "", r["id"])
 
         products = {r["sku_id"]: r["product_id"] for r in db.q("SELECT sku_id, product_id FROM uzum_skus")}  # new SKU may be in
         for inv in db.q("SELECT * FROM uzum_invoices WHERE account=? AND doc_id IS NULL AND canceled=0 "
@@ -877,6 +927,8 @@ def apply_invoices(sklad: Sklad, account: str, rows: list[dict]) -> None:
                 db.run("UPDATE uzum_invoices SET doc_id=? WHERE id=?", doc_id, inv["id"])
 
         for inv in db.q("SELECT * FROM uzum_invoices WHERE account=? AND announced<>'old' ORDER BY id", account):
+            if inv["done"] and not inv["doc_id"] and not inv["canceled"] and inv["announced"] != "done":
+                inv["doc_id"] = _settle(sklad, inv, products)
             closed = bool(inv["doc_id"] and inv["done"]) and _close_shipment(sklad, inv["doc_id"], products)
             if inv["announced"] == "done":
                 continue
@@ -891,7 +943,8 @@ def apply_invoices(sklad: Sklad, account: str, rows: list[dict]) -> None:
                 if inv["accepted"] < inv["total"] and not inv["short_state"]:  # a task for the manager
                     db.run("UPDATE uzum_invoices SET short_state=1 WHERE id=?", inv["id"])
                     sklad.notify(f"📋 Задание «Недосдача»\n{inv_title(inv)}\nUzum принял {inv['accepted']} из {inv['total']} шт.\n"
-                                 "Менеджер: разберитесь, где товар, и отметьте на сайте: Накладные → Недосдача.", "task")
+                                 "Напишите причину. Задание висит, пока его не закроют: Накладные → Недосдача.", "task", mention=True,
+                                 buttons=[[{"text": "💬 Написать причину", "start": f"short_{inv['id']}"}]])
                 mark = "done"
             elif accepting(inv) and inv["announced"] != "accepting":
                 sklad.notify(f"📥 {inv_title(inv)}\nUzum начал приёмку\nНакладная №{inv['number']}\nИП: {account}\nМагазин: {inv['shop']}\n"

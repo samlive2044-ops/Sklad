@@ -19,10 +19,10 @@ from aiogram.utils.web_app import safe_parse_webapp_init_data
 
 from . import excel
 from .money import Money
-from .core import (CHANNELS, TOPICS, ROLE_NAMES, STATUS_NAMES, TYPES, Forbidden, Sklad, SkladError, as_int, need, today)
-from .uzum import close_shortage, invoice_facts, invoice_list, lost_goods, paid_storage, shortages
+from .core import (CHANNELS, TOPICS, ROLE_NAMES, STATUS_NAMES, TYPES, Forbidden, Sklad, SkladError, as_int, is_boss, need, today)
+from .uzum import close_shortage, explain_shortage, invoice_facts, invoice_list, lost_goods, paid_storage, shortages
 from .cabinet import NOT_SET, CabinetError
-from . import plan, vision
+from . import buy, plan, trips, vision
 from .tenants import CURRENT, Ctx, Live, MAIN, Tenants
 
 log = logging.getLogger("web")
@@ -43,6 +43,12 @@ PICTURE_WAIT = 12
 
 
 SCRAPERS = ("curl", "wget", "httpx", "python-requests", "scrapy", "go-http", "libwww", "axios", "node-fetch", "java/")
+
+
+def image_ext(content: bytes) -> str | None:
+    """The real kind of a picture by its first bytes."""
+    ext = next((e for magic, e in {b"\xff\xd8\xff": "jpg", b"\x89PNG": "png", b"RIFF": "webp"}.items() if content.startswith(magic)), None)
+    return None if ext == "webp" and content[8:12] != b"WEBP" else ext
 
 
 class _Photos:
@@ -475,7 +481,7 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
                                   "title": sklad.db.setting("topics_title") if chat else "",
                                   "topics": [name for kind, name in TOPICS if kind in topics],
                                   "acts": bool(cabinet and cabinet.enabled),
-                                  "error": sklad.db.setting("tg_error") or ""})
+                                  "error": sklad.db.setting("tg_error") or sklad.db.setting("pin_error") or ""})
 
     async def group_test(request):
         need(request["user"], 3)
@@ -611,6 +617,7 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
 
     thumbs = Path(data_dir or ".") / "thumbs"  # small copies of Uzum pictures, fetched once
     fetching: set = set()
+    making: set = set()
 
     def thumb_file(url: str) -> Path:
         return thumbs / (hashlib.sha1(url.encode()).hexdigest() + ".jpg")
@@ -660,9 +667,9 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
         return found
 
     def hide_money(u: dict, d: dict) -> dict:
-        """Prices of a batch (yuan, rates, cargo, cost) are the owner's."""
-        if u["role"] != "owner":
-            for key in ("rate_cny", "rate_usd", "cargo_usd"):
+        """Prices of a batch (yuan, rates, cargo, cost) are for the owner; the manager sees them in the batches only."""
+        if u["role"] != "owner" and not (is_boss(u) and d.get("type") == "supply"):
+            for key in ("rate_cny", "rate_usd", "cargo_usd", "total_cny", "shot"):
                 d.pop(key, None)
             for line in d.get("lines") or []:
                 for key in ("price_cny", "cargo_usd", "cost"):
@@ -699,7 +706,11 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
         return web.json_response(plan.save_settings(sklad, request["user"], await body(request)))
 
     async def shortage_list(request):
-        return web.json_response({"items": shortages(sklad, request["user"])})
+        items = shortages(sklad, request["user"])
+        if request["user"]["role"] != "owner":  # the staff works with shops, not with legal entities
+            for x in items:
+                x.pop("account", None)
+        return web.json_response({"items": items})
 
     async def shortage_close(request):
         data = await body(request)
@@ -712,20 +723,99 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
     async def batches(request):
         return web.json_response({"batches": sklad.batches(request["user"], request.query.get("product"))})
 
-    async def supply_read(request):
-        need(request["user"], 2)
+    async def shortage_reason(request):
+        data = await body(request)
+        return web.json_response(explain_shortage(sklad, request["user"], data.get("id"), data.get("note")))
+
+    # ---------------- goods on the way from China
+    async def transit(request):
+        u = request["user"]
+        need(u, 1)
+        rows = sklad.db.q("SELECT id FROM docs WHERE type='supply' AND status IN ('planned','transit') ORDER BY eta='', eta, id")
+        came = sklad.db.q("SELECT id FROM docs WHERE type='supply' AND status='received' ORDER BY updated_at DESC, id DESC LIMIT 100")
+
+        def view(r):
+            d = sklad.doc(r["id"])
+            d = hide_money(u, {**d, **buy.card_view(sklad, d), "actions": sklad.actions(u, d)})
+            if u["role"] != "owner":
+                d.pop("account", None)
+            return d
+        out = {"coming": [view(r) for r in rows], "came": [view(r) for r in came], "drafts": []}
+        if is_boss(u):
+            out.update(drafts=buy.drafts(sklad, u), rates=buy.last_rates(sklad, u))
+        return web.json_response(out)
+
+    async def order_save(request):
+        u, data = request["user"], await body(request)
+        d = (buy.edit_order if data.get("id") else buy.confirm_draft if data.get("draft") else buy.create_order)(sklad, u, data)
+        return web.json_response(hide_money(u, d))
+
+    async def order_drop(request):
+        buy.delete_draft(sklad, request["user"], (await body(request)).get("draft"))
+        return web.json_response({"ok": True})
+
+    async def order_arrive(request):
+        return web.json_response(hide_money(request["user"], buy.arrive(sklad, request["user"], await body(request))))
+
+    async def order_fact(request):
+        return web.json_response(hide_money(request["user"], buy.set_fact(sklad, request["user"], await body(request))))
+
+    async def order_photo(request):
+        need(request["user"], 1)
         form = await request.post()
         upload = form.get("file")
         if not isinstance(upload, web.FileField):
-            raise SkladError("Выберите скриншот")
+            raise SkladError("Выберите фото")
         content = upload.file.read()
-        kinds = {b"\xff\xd8\xff": "image/jpeg", b"\x89PNG": "image/png", b"RIFF": "image/webp"}
-        mime = next((m for magic, m in kinds.items() if content.startswith(magic)), None)
-        if mime == "image/webp" and content[8:12] != b"WEBP":
-            mime = None
-        if not mime or len(content) > 6 * 1024 * 1024:
-            raise SkladError("Нужен скриншот JPG, PNG или WEBP до 6 МБ")
-        return web.json_response({"items": await vision.read_order(content, mime)})
+        ext = image_ext(content)
+        if not ext or len(content) > 6 * 1024 * 1024:
+            raise SkladError("Нужно фото JPG, PNG или WEBP до 6 МБ")
+        name = f"{secrets.token_hex(16)}.{ext}"
+        photos.mkdir(parents=True, exist_ok=True)
+        (photos / name).write_bytes(content)
+        try:
+            return web.json_response(buy.set_arrive_photo(sklad, request["user"], form.get("id"), name))
+        except SkladError:
+            (photos / name).unlink(missing_ok=True)
+            raise
+
+    # ---------------- trips to Uzum
+    async def trips_get(request):
+        u = request["user"]
+        out = {"ready": trips.ready(sklad, u)}
+        if is_boss(u):
+            out["plan"] = trips.propose(sklad, u)
+        if u["role"] != "owner":
+            plan_ = out.get("plan") or {"trips": [], "held": []}
+            for x in ([i for t in out["ready"] for i in t["invoices"]] + plan_["held"] +
+                      [y for t in plan_["trips"] for s in t["shops"] for y in (s, *s["items"])]):
+                x.pop("account", None)
+        return web.json_response(out)
+
+    async def trips_approve(request):
+        ready_cabinet = seller()  # without a sign-in nothing is approved
+        done = trips.approve(sklad, request["user"], await body(request))
+        task = asyncio.create_task(trips.work(sklad, ready_cabinet))  # the first ones are made at once
+        making.add(task)  # otherwise the task may be thrown away before it finishes
+        task.add_done_callback(making.discard)
+        return web.json_response(done)
+
+    async def trips_queue(request):
+        data = await body(request)
+        return web.json_response(trips.queue_act(sklad, request["user"], data.get("id"), bool(data.get("again"))))
+
+    async def trips_depart(request):
+        data = await body(request)
+        if not cabinet:
+            raise SkladError("Uzum не подключён")
+        return web.json_response(trips.depart(sklad, cabinet, request["user"], list(data.get("ids") or [])[:300], data.get("warehouse_id")))
+
+    async def trips_settings(request):
+        return web.json_response(trips.save_settings(sklad, request["user"], await body(request)))
+
+    async def per_box(request):
+        data = await body(request)
+        return web.json_response({"per_box": trips.set_per_box(sklad, request["user"], list(data.get("ids") or [])[:500], data.get("qty"))})
 
     async def helper(request):
         u = request["user"]
@@ -902,11 +992,18 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
         web.get("/static/lenis.min.js", page("lenis.min.js", "application/javascript")),
         web.get("/static/extra.js", page("extra.js", "application/javascript")),
         web.get("/static/invoice.js", page("invoice.js", "application/javascript")),
+        web.get("/static/transit.js", page("transit.js", "application/javascript")),
+        web.get("/static/trips.js", page("trips.js", "application/javascript")),
         web.get("/static/boxes.js", page("boxes.js", "application/javascript")),
         web.get("/api/boxes", box_list), web.get("/api/box", box_one), web.post("/api/boxes", box_add),
         web.post("/api/box/place", box_place), web.post("/api/box/disband", box_disband), web.post("/api/box/item", box_item), web.get("/api/pick", pick),
         web.get("/api/qr", qr),
-        web.get("/api/rates", rates), web.post("/api/rates", rates_save), web.post("/api/cost", cost_save), web.post("/api/price", price_save), web.post("/api/seasonal", seasonal_save), web.post("/api/batch", batch_save), web.get("/api/batches", batches), web.post("/api/supply/read", supply_read), web.get("/api/shortages", shortage_list), web.get("/api/autoplan", autoplan), web.get("/api/lost", lost), web.post("/api/help", helper), web.post("/api/autoplan/settings", autoplan_settings), web.post("/api/shortage/close", shortage_close), web.post("/api/comm", comm_save),
+        web.get("/api/rates", rates), web.post("/api/rates", rates_save), web.post("/api/cost", cost_save), web.post("/api/price", price_save), web.post("/api/seasonal", seasonal_save), web.post("/api/batch", batch_save), web.get("/api/batches", batches), web.get("/api/shortages", shortage_list), web.get("/api/autoplan", autoplan), web.get("/api/lost", lost), web.post("/api/help", helper), web.post("/api/autoplan/settings", autoplan_settings), web.post("/api/shortage/close", shortage_close),
+        web.post("/api/shortage/reason", shortage_reason), web.get("/api/transit", transit), web.post("/api/order", order_save),
+        web.post("/api/order/drop", order_drop), web.post("/api/order/arrive", order_arrive), web.post("/api/order/fact", order_fact),
+        web.post("/api/order/photo", order_photo), web.get("/api/trips", trips_get), web.post("/api/trips/approve", trips_approve),
+        web.post("/api/trips/queue", trips_queue), web.post("/api/trips/depart", trips_depart),
+        web.post("/api/trips/settings", trips_settings), web.post("/api/per-box", per_box), web.post("/api/comm", comm_save),
         web.get("/static/i18n.js", page("i18n.js", "application/javascript")), web.get("/static/uz.js", dictionary),
         web.post("/api/lang", language), web.post("/api/card-name", card_name),
         web.get("/sw.js", page("sw.js", "application/javascript")), web.get("/photo/{name}", photo),

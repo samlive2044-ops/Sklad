@@ -18,7 +18,7 @@ from urllib.parse import urlencode
 
 import aiohttp
 
-from .core import TZ, Sklad, SkladError, as_int, clean, need, now, picture, today
+from .core import TZ, Sklad, SkladError, as_int, clean, need, need_boss, now, picture, today
 from .uzum import invoice_state, shown_number
 
 log = logging.getLogger("cabinet")
@@ -45,6 +45,10 @@ NO_ANSWER = "Кабинет Uzum не отвечает. Попробуйте е�
 
 class CabinetError(SkladError):
     """A message that is safe to show: never contains a password or a token."""
+
+
+class Unsure(CabinetError):
+    """The connection broke in the middle: Uzum may have done it, so it must not be repeated by itself."""
 
 
 class NoAccess(CabinetError):
@@ -463,8 +467,8 @@ class SellerCabinet:
 
     # ---------- cancel ----------
     async def cancel(self, user: dict, invoice_id, return_goods: bool = False, accept_fine: bool = False) -> dict:
-        """The cabinet's «Отменить поставку». It cannot be taken back, so everything is checked first. Owner only."""
-        need(user, 3)
+        """The cabinet's «Отменить поставку». It cannot be taken back, so everything is checked first. Owner or manager."""
+        need_boss(user)
         db = self.sklad.db
         async with self.lock:
             row = self._invoice(invoice_id)
@@ -533,7 +537,7 @@ class SellerCabinet:
                 answer = await self.call(login, "POST", f"/seller/shop/{shop_id}/v2/invoice/create",
                                          {"skuList": items, "timeFrom": time_from, "stockId": stock["id"]})
             except ConnectionError:
-                raise CabinetError("Связь с Uzum оборвалась. Накладная могла создаться, а могла и нет: "
+                raise Unsure("Связь с Uzum оборвалась. Накладная могла создаться, а могла и нет: "
                                    "проверьте кабинет Uzum перед повтором.") from None
             except CabinetError:
                 self.used.pop(token, None)  # Uzum said no: the same button may be pressed again
@@ -609,7 +613,8 @@ class SellerCabinet:
                        invoice_id or -int(time.time() * 1000), shop["account"], shop_id, shop["shop"], number,
                        "CREATED", "Создана из склада", today(), "", total, 0,
                        json.dumps(stored, ensure_ascii=False), 0, 0, doc_id, "new", time_from // 1000, stock["title"])
-                self.sklad.db.run("UPDATE uzum_invoices SET act_state=1 WHERE shop_id=? AND number=?", shop_id, number)
+                self.sklad.db.run("UPDATE uzum_invoices SET act_state=1, made_by=?, auto=? WHERE shop_id=? AND number=?",
+                                  user["name"], int(bool(data.get("auto"))), shop_id, number)
                 self.sklad.event(user["id"], doc_id, f"Создана накладная Uzum №{number or '?'} ({shop['shop']}), {total} шт")
                 from .uzum import _where_text, inv_title
                 products = {r["sku_id"]: r["product_id"] for r in db.q("SELECT sku_id, product_id FROM uzum_skus")}

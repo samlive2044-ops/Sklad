@@ -9,6 +9,7 @@ import json
 import math
 
 from .core import Sklad, SkladError, as_int, need, now, sku_code, today
+from .uzum import date_passed
 
 DEFAULTS = {"cover_days": 20, "max_days": 45, "lead_days": 3, "min_truck": 0, "round_to": 1, "urgent_days": 5}
 LIMITS = {"cover_days": (1, 120), "max_days": (5, 365), "lead_days": (0, 30), "min_truck": (0, 100000),
@@ -45,23 +46,47 @@ def _rounded(qty: int, step: int, most: int) -> int:
     return up if up <= most else (most // step) * step
 
 
-def build(sklad: Sklad, user: dict | None = None) -> dict:
-    """The plan for every shop, the most urgent first. Our own stock is shared out between shops by urgency."""
-    if user is not None:
-        need(user, 2)
-    owner = bool(user) and user.get("role") == "owner"  # cost price is the owner's
-    db = sklad.db
-    s = settings(sklad)
-    coming: dict[int, int] = {}  # sku -> pieces already in invoices Uzum has not accepted yet
-    for r in db.q("SELECT items FROM uzum_invoices WHERE done=0 AND canceled=0"):
+def expected(sklad: Sklad) -> dict[int, int]:
+    """sku -> pieces already in invoices Uzum has not accepted yet, or approved and waiting for a date."""
+    out: dict[int, int] = {}
+    for r in sklad.db.q("SELECT * FROM uzum_invoices WHERE done=0 AND canceled=0"):
+        if date_passed(r):
+            continue  # its day went by and nothing came: it will not refill the stock
         for i in json.loads(r["items"] or "[]"):
-            coming[i["sku_id"]] = coming.get(i["sku_id"], 0) + max(i["qty"] - i["accepted"], 0)
-    ours = {r["product_id"]: r["n"] for r in db.q(
+            out[i["sku_id"]] = out.get(i["sku_id"], 0) + max(i["qty"] - i["accepted"], 0)
+    for r in sklad.db.q("SELECT items FROM auto_invoices WHERE status IN ('wait','making')"):
+        for i in json.loads(r["items"]):
+            out[i["sku_id"]] = out.get(i["sku_id"], 0) + i["qty"]
+    return out
+
+
+def promised(sklad: Sklad) -> dict[int, int]:
+    """product -> pieces that lie here (or are on the way) but already belong to an invoice of the program."""
+    skus = {r["sku_id"]: r["product_id"] for r in sklad.db.q("SELECT sku_id, product_id FROM uzum_skus")}
+    out: dict[int, int] = {}
+    rows = [r for r in sklad.db.q("SELECT * FROM uzum_invoices WHERE done=0 AND canceled=0 AND doc_id IS NULL AND made_by<>''")
+            if not date_passed(r)]
+    rows += sklad.db.q("SELECT items FROM auto_invoices WHERE status IN ('wait','making')")
+    for r in rows:
+        for i in json.loads(r["items"] or "[]"):
+            pid = skus.get(i["sku_id"])
+            out[pid] = out.get(pid, 0) + i["qty"]
+    return out
+
+
+def on_shelf(sklad: Sklad) -> dict[int, int]:
+    """product -> good pieces here that no planned shipment holds."""
+    ours = {r["product_id"]: r["n"] for r in sklad.db.q(
         "SELECT product_id, COALESCE(SUM(qty),0) n FROM moves WHERE bucket='good' GROUP BY product_id")}
-    held = {r["product_id"]: r["n"] for r in db.q(  # planned shipments already hold these pieces
+    held = {r["product_id"]: r["n"] for r in sklad.db.q(
         "SELECT l.product_id, SUM(l.qty) n FROM doc_lines l JOIN docs d ON d.id=l.doc_id "
         "WHERE d.type IN ('ship','transfer') AND d.status='planned' GROUP BY l.product_id")}
-    free = {pid: max(n - held.get(pid, 0), 0) for pid, n in ours.items()}
+    return {pid: max(n - held.get(pid, 0), 0) for pid, n in ours.items()}
+
+
+def needs(sklad: Sklad, owner: bool = False) -> list[dict]:
+    """What every selling SKU lacks on Uzum, the one that runs out first at the top."""
+    db, s, coming = sklad.db, settings(sklad), expected(sklad)
     rows = []
     for r in db.q("SELECT u.*, p.name pname, p.cost FROM uzum_skus u JOIN products p ON p.id=u.product_id "
                   "WHERE p.archived=0 AND COALESCE(u.sold30,0)>0"):
@@ -80,8 +105,18 @@ def build(sklad: Sklad, user: dict | None = None) -> dict:
         rows.append({"sku_id": r["sku_id"], "product_id": r["product_id"], "account": r["account"], "shop_id": r["shop_id"],
                      "shop": r["shop"] or "", "name": sku_code(r) or r["title"] or r["pname"], "fbo": r["fbo"] or 0,
                      "coming": coming.get(r["sku_id"], 0), "daily": round(daily, 1), "left": round(left, 1),
-                     "want": min(want, room), "room": room, "urgent": urgent, "surge": surge, "price": (r["cost"] or 0) if owner else 0})
-    rows.sort(key=lambda x: x["left"])  # the shop that runs out first gets our goods first
+                     "want": min(want, room), "room": room, "card": f"u{r['shop_id']}-{r['uz_product']}", "urgent": urgent,
+                     "surge": surge, "price": (r["cost"] or 0) if owner else 0})
+    return sorted(rows, key=lambda x: x["left"])  # the shop that runs out first gets our goods first
+
+
+def build(sklad: Sklad, user: dict | None = None) -> dict:
+    """The plan for every shop, the most urgent first. Our own stock is shared out between shops by urgency."""
+    if user is not None:
+        need(user, 2)
+    s, rows = settings(sklad), needs(sklad, bool(user) and user.get("role") == "owner")  # cost price is the owner's
+    taken = promised(sklad)
+    free = {pid: max(n - taken.get(pid, 0), 0) for pid, n in on_shelf(sklad).items()}
     shops: dict = {}
     for x in rows:
         have = free.get(x["product_id"], 0)
@@ -122,7 +157,7 @@ def daily_notice(sklad: Sklad) -> bool:
         lines.append(f"{'🔴' if shop['urgent'] else '🟢'} {shop['shop']}: {shop['total']} шт, SKU {len([i for i in shop['items'] if i['qty']])}")
         for i in [i for i in shop["items"] if i["qty"]][:5]:
             lines.append(f"   • {i['name']}: {i['qty']} шт (на Uzum {i['fbo']}, хватит на {i['left']} дн)")
-    lines.append("Откройте сайт: Накладные → «🤖 Автоплан». Накладная создаётся только вашей кнопкой.")
+    lines.append("Откройте сайт: Накладные → «Рейсы». Накладные создаются только вашей кнопкой «✅ Создать всё».")
     sklad.notify("\n".join(lines), "invoice")
     sklad.db.set_setting("autoplan_at", now())
     return True

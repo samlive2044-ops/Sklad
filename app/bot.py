@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 from datetime import datetime
 
 import aiohttp
@@ -13,13 +14,14 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
-                           KeyboardButton, LinkPreviewOptions, MenuButtonWebApp, Message, ReplyKeyboardMarkup, WebAppInfo)
+                           KeyboardButton, LinkPreviewOptions, MenuButtonWebApp, Message, MessageEntity, ReplyKeyboardMarkup,
+                           User, WebAppInfo)
 
-from . import excel
-from .core import STATUS_NAMES, TOPICS, TZ, Sklad, SkladError, today
+from . import buy, excel, trips, vision
+from .core import STATUS_NAMES, TOPICS, TZ, Sklad, SkladError, is_boss, today
 from .i18n import tr
 from .tenants import CURRENT
-from .uzum import date_passed, invoice_state
+from .uzum import date_passed, explain_shortage, invoice_state
 
 log = logging.getLogger("bot")
 ACT_TRIES = 12
@@ -28,7 +30,7 @@ HELP = "Пользуйтесь кнопками внизу. Чтобы найт�
 # the buttons under the message field; the text of a pressed button comes back as a message
 BUTTONS = {"app": "📦 Склад", "find": "🔍 Найти товар", "low": "⚠️ Заканчивается", "returns": "↩️ Возвраты",
            "tasks": "📋 Задания", "transit": "🚚 В пути", "summary": "📊 Сводка", "site": "🔗 Ссылка на сайт",
-           "uzum": "🟣 Кабинеты Uzum", "invoices": "🧾 Накладные"}
+           "uzum": "🟣 Кабинеты Uzum", "invoices": "🧾 Накладные", "order": "📷 Заказ из Китая"}
 ROWS = (("invoices", "tasks"), ("returns", "low"), ("transit", "find"), ("summary", "site"))
 SWITCH = {"ru": "🌐 O‘zbekcha", "uz": "🌐 Русский"}
 PRESSED = {tr(label, lang): key for key, label in BUTTONS.items() for lang in ("ru", "uz")}
@@ -38,6 +40,8 @@ PRESSED.update({label: "lang" for label in SWITCH.values()})
 def keyboard(user: dict) -> ReplyKeyboardMarkup:
     lang = user.get("lang") or "ru"
     rows = [[KeyboardButton(text=tr(BUTTONS[key], lang)) for key in row] for row in ROWS]
+    if is_boss(user):
+        rows.insert(0, [KeyboardButton(text=tr(BUTTONS["order"], lang))])
     last = [KeyboardButton(text=SWITCH[lang])]
     if user["role"] == "owner":
         last.append(KeyboardButton(text=tr(BUTTONS["uzum"], lang)))
@@ -60,6 +64,10 @@ NO_ADDRESS = ("У сайта пока нет адреса, поэтому не �
 class AddCabinet(StatesGroup):
     name = State()
     key = State()
+
+
+class Shortage(StatesGroup):
+    reason = State()
 
 
 async def set_menu_button(bot: Bot, public_url: str):
@@ -143,7 +151,7 @@ def invoice_text(sklad: Sklad, account: str, shop_id: int, lang: str = "ru", sho
 
 
 def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, data_dir=None, uzum=None,
-              version: str = "", tenants=None):
+              version: str = "", tenants=None, cabinet=None):
     bot = Bot(token)
     dp = Dispatcher()
     router = Router()
@@ -187,8 +195,19 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
             await reply(message, f"Нет доступа. Попросите владельца прислать приглашение.\nВаш ID: {message.from_user.id}")
 
     @router.message(CommandStart(), F.chat.type == "private")
-    async def start(message: Message, command: CommandObject):
+    async def start(message: Message, command: CommandObject, state: FSMContext):
         arg = command.args or ""
+        await state.clear()
+        if arg.startswith("short_") and arg[6:].isdigit() and member(message):  # the button under «Недосдача»
+            row = sklad.db.one("SELECT number, shop, total, accepted FROM uzum_invoices WHERE id=? AND short_state=1", int(arg[6:]))
+            if not row:
+                await reply(message, "Это задание уже закрыто")
+                return
+            await state.set_state(Shortage.reason)
+            await state.update_data(invoice=int(arg[6:]))
+            await reply(message, f"Накладная №{row['number']} ({row['shop']}): Uzum принял {row['accepted']} из {row['total']} шт.\n"
+                                 "Напишите одним сообщением, почему не хватает.\n/cancel — отмена")
+            return
         if tenants and arg.startswith("own_"):  # the owner of a client binds his Telegram with the code he was given
             try:
                 ctx = tenants.claim_owner(arg[4:], message.from_user.id)
@@ -284,6 +303,13 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
                     for n, name in enumerate(accounts) for s in invoice_shops(sklad, name)]))
             await reply(message, "Выберите ИП", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text=name, callback_data=f"nk:{n}")] for n, name in enumerate(accounts)]))
+        elif key == "order":
+            if not is_boss(user):
+                return await denied(message)
+            await reply(message, "Пришлите скриншот заказа с 1688 или из WeChat. Можно несколько по одному.\n"
+                                 "Я прочитаю товар, количество и юани. В «Товары в пути» он попадёт только после вашей проверки."
+                        + ("" if vision.enabled() else "\n\n⚠️ Чтение скриншотов не подключено: нужен ключ GEMINI_API_KEY в Railway. "
+                           "Скриншот сохраню, товар выберете сами."))
         elif key == "find":
             await reply(message, "Напишите часть названия, артикул или штрихкод.")
         elif key == "uzum":
@@ -348,6 +374,102 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
                 await call.message.answer(part, link_preview_options=NO_PREVIEW,
                                           reply_markup=create if n == len(texts) - 1 else None)
         await call.answer()
+
+    # ---------------- a screenshot of an order from China: owner and manager
+    @router.message(F.chat.type == "private", F.photo | F.document.mime_type.startswith("image/"))
+    async def order_shot(message: Message):
+        user = member(message)
+        if not user:
+            return await denied(message)
+        if not is_boss(user):
+            return await reply(message, "Скриншоты заказов присылает владелец или менеджер.")
+        file = message.photo[-1] if message.photo else message.document
+        if (file.file_size or 0) > 6 * 1024 * 1024:
+            return await reply(message, "Скриншот больше 6 МБ. Пришлите его как фото, а не файлом.")
+        await reply(message, "Читаю скриншот, это до минуты…")
+        content = (await bot.download(file)).read()
+        kinds = {b"\xff\xd8\xff": ("jpg", "image/jpeg"), b"\x89PNG": ("png", "image/png"), b"RIFF": ("webp", "image/webp")}
+        ext, mime = next((v for magic, v in kinds.items() if content.startswith(magic)), ("", ""))
+        if not ext or (ext == "webp" and content[8:12] != b"WEBP"):
+            return await reply(message, "Нужен скриншот JPG, PNG или WEBP.")
+        home = CURRENT.get().home if tenants else data_dir
+        name = f"{secrets.token_hex(16)}.{ext}"
+        (home / "photos").mkdir(parents=True, exist_ok=True)
+        (home / "photos" / name).write_bytes(content)
+        items, problem = [], ""
+        try:
+            items = await vision.read_order(content, mime, *buy.catalog(sklad))
+        except SkladError as e:
+            problem = str(e)
+        ids = buy.add_drafts(sklad, user, name, items, problem)
+        names = {r["id"]: r["name"] for r in sklad.db.q("SELECT id, name FROM products")}
+        lines = ["📷 Заказ прочитан. Проверьте и подтвердите:" if items else f"⚠️ {problem}\nСкриншот сохранён. Выберите товар сами:"]
+        for i in items[:20]:
+            known = names.get(i.get("product_id"))
+            lines.append(f"• {known or '❓ ' + i['title'] + (' ' + i['variant'] if i['variant'] else '')}: {i['qty']} шт"
+                         + (f", {i['price_cny']:g} ¥ за штуку" if i["price_cny"] else ""))
+        if any(not i.get("product_id") for i in items):
+            lines.append("❓ — не нашёл такого товара в ваших магазинах, выберите его сами.")
+        lang, markup = user.get("lang") or "ru", None
+        if public_url.startswith("https://"):
+            url = f"{public_url.rstrip('/')}/?order={ids[0]}"
+            markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=tr("✅ Проверить", lang), web_app=WebAppInfo(url=url))]])
+        else:
+            lines.append("Откройте сайт: Товары в пути → Ждёт проверки")
+        await reply(message, "\n".join(lines), reply_markup=markup)
+
+    @router.message(Shortage.reason, F.chat.type == "private", F.text, ~F.text.startswith("/"))
+    async def shortage_reason(message: Message, state: FSMContext):
+        user = member(message)
+        data = await state.get_data()
+        if not user:
+            return await denied(message)
+        try:
+            explain_shortage(sklad, user, data.get("invoice"), message.text)
+        except SkladError as e:
+            return await reply(message, str(e))
+        await state.clear()
+        await reply(message, "Спасибо, причина записана.")
+
+    # ---------------- an invoice whose goods are late: «Ждём» or «Отменить», owner and manager only
+    @router.callback_query(F.data.startswith("bn:"))
+    async def burning_pressed(call: CallbackQuery):
+        user = sklad.user_by_tg(call.from_user.id)
+        lang = (user or {}).get("lang") or "ru"
+        if not is_boss(user) or not call.message:
+            return await call.answer(tr("Решает владелец или менеджер", lang), show_alert=True)
+        _, what, inv_id = call.data.split(":")
+
+        def keys(*row):
+            return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=tr(t, lang), callback_data=f"bn:{k}:{inv_id}") for t, k in row]])
+        try:
+            if what == "c":  # cancelling cannot be taken back: asked once more
+                row = sklad.db.one("SELECT slot FROM uzum_invoices WHERE id=?", int(inv_id)) or {}
+                fine = (row.get("slot") or 0) - datetime.now().timestamp() < 48 * 3600
+                await call.message.edit_reply_markup(reply_markup=keys(("⚠️ Да, со штрафом" if fine else "Да, отменить", "y"), ("Нет", "n")))
+                return await call.answer(tr("До приёмки меньше 48 часов: Uzum возьмёт штраф. Отменить?" if fine
+                                            else "Накладная отменится в Uzum, вернуть её нельзя. Отменить?", lang), show_alert=True)
+            if what == "n":
+                await call.message.edit_reply_markup(reply_markup=keys(("⏳ Ждём", "w"), ("✕ Отменить", "c")))
+                return await call.answer()
+            if what == "w":
+                done = trips.burn_wait(sklad, user, inv_id)
+            elif what == "y" and cabinet:
+                await call.answer(tr("Отменяю…", lang))
+                await cabinet.cancel(user, inv_id, True, True)
+                done = f"✕ Отменена. Решил: {user['name']}"
+            else:
+                return await call.answer()
+        except SkladError as e:
+            try:
+                return await call.answer(tr(str(e), lang)[:190], show_alert=True)
+            except TelegramAPIError:  # the press was already answered: write it under the message
+                return await call.message.reply(tr(str(e), lang))
+        await call.message.edit_text(f"{call.message.text}\n\n{tr(done, lang)}", link_preview_options=NO_PREVIEW)
+        try:
+            await call.answer()
+        except TelegramAPIError:
+            pass
 
     @router.callback_query(F.data.startswith("uz:"))
     async def cabinet_button(callback: CallbackQuery, state: FSMContext):
@@ -606,6 +728,46 @@ def destination(sklad: Sklad, kind: str) -> tuple:
     return where, sklad.db.setting(f"{where}_chat"), sklad.db.setting(f"{where}_thread")
 
 
+async def buttons(bot: Bot, rows, lang: str) -> InlineKeyboardMarkup | None:
+    """rows from Sklad.notify: {text, data} is answered here, {text, start} opens the private chat with the bot."""
+    if not rows:
+        return None
+    name = (await bot.me()).username if any("start" in b for row in rows for b in row) else ""
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text=tr(b["text"], lang), **({"url": f"https://t.me/{name}?start={b['start']}"} if "start" in b else {"callback_data": b["data"]}))
+        for b in row] for row in rows])
+
+
+def tagged(sklad: Sklad, text: str) -> tuple[str, list[MessageEntity]]:
+    """The staff is called by name under the message: every name is a mention, so each phone rings."""
+    size = lambda s: len(s.encode("utf-16-le")) // 2  # Telegram counts in UTF-16
+    entities, text = [], text + "\n\n👥 "
+    for n, u in enumerate(sklad.db.q("SELECT tg_id, name FROM users WHERE active=1 AND tg_id IS NOT NULL ORDER BY id LIMIT 20")):
+        text += ", " if n else ""
+        entities.append(MessageEntity(type="text_mention", offset=size(text), length=size(u["name"]),
+                                      user=User(id=u["tg_id"], is_bot=False, first_name=u["name"])))
+        text += u["name"]
+    return (text, entities) if entities else (text[:-4], [])
+
+
+async def pin(bot: Bot, sklad: Sklad, chat: int, message_id: int) -> None:
+    """The new summary is pinned instead of yesterday's. Without the right to pin the message is simply there."""
+    old = sklad.db.setting("pinned")
+    try:
+        await bot.pin_chat_message(chat, message_id, disable_notification=True)
+        sklad.db.set_setting("pinned", f"{chat}:{message_id}")
+        sklad.db.set_setting("pin_error", "")
+    except TelegramAPIError as e:
+        log.warning("summary not pinned: %s", e)
+        sklad.db.set_setting("pin_error", "Бот не может закреплять сообщения: дайте ему право «Закрепление сообщений» в группе")
+        return
+    if old.startswith(f"{chat}:"):
+        try:
+            await bot.unpin_chat_message(chat, message_id=int(old.split(":")[1]))
+        except TelegramAPIError as e:
+            log.warning("old summary not unpinned: %s", e)
+
+
 async def send_outbox(bot: Bot, sklad: Sklad, owner_id: int | None) -> None:
     """Deliver queued notifications one by one; a message is marked sent only after Telegram accepted it."""
     for item in sklad.db.q("SELECT * FROM outbox WHERE sent=0 AND next_at<=? ORDER BY id LIMIT 10",
@@ -617,9 +779,18 @@ async def send_outbox(bot: Bot, sklad: Sklad, owner_id: int | None) -> None:
         try:
             reader = sklad.db.one("SELECT lang FROM users WHERE role='owner' ORDER BY id") or {}
             text = without_ip(item["text"]) if chat else item["text"]
-            for part in chunks(tr(text, reader.get("lang") or "ru")):
-                await bot.send_message(target, part, message_thread_id=int(thread) if chat and thread else None,
-                                       link_preview_options=NO_PREVIEW)
+            lang, opts = reader.get("lang") or "ru", json.loads(item["opts"] or "{}")
+            parts = list(chunks(tr(text, lang), 3500 if opts.get("mention") else 4000))
+            markup, entities = await buttons(bot, opts.get("buttons"), lang), None
+            if chat and opts.get("mention"):
+                parts[-1], entities = tagged(sklad, parts[-1])
+            for n, part in enumerate(parts):
+                last = n == len(parts) - 1
+                sent = await bot.send_message(target, part, message_thread_id=int(thread) if chat and thread else None,
+                                              link_preview_options=NO_PREVIEW, reply_markup=markup if last else None,
+                                              entities=entities if last else None)
+                if n == 0 and chat and opts.get("pin"):
+                    await pin(bot, sklad, target, sent.message_id)
         except TelegramRetryAfter as e:
             await asyncio.sleep(e.retry_after)
             return
@@ -694,6 +865,15 @@ async def background(bot: Bot | None, sklad: Sklad, owner_id: int | None, data_d
                 sklad.notify(sklad.summary_text())
                 sklad.db.set_setting("summary_day", day)
 
+        async def to_uzum():
+            """Approved invoices whose date has opened, late goods, the morning list of trips."""
+            if cabinet and cabinet.enabled:
+                await trips.work(sklad, cabinet, 3)
+            if now.minute % 10 == 0:
+                trips.burning(sklad)
+            if now.hour >= summary_hour:
+                trips.summary(sklad)
+
         async def messages():
             if bot:
                 await send_outbox(bot, sklad, oid)
@@ -710,7 +890,7 @@ async def background(bot: Bot | None, sklad: Sklad, owner_id: int | None, data_d
                     await bot.send_document(oid, BufferedInputFile(content, copy.name),
                                             caption="Еженедельная копия базы склада. Храните её у себя.")
 
-        for job in (daily, summary, messages, weekly):
+        for job in (daily, summary, to_uzum, messages, weekly):
             try:
                 await job()
             except asyncio.CancelledError:

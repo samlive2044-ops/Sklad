@@ -6,8 +6,8 @@ if (initData) { tg.ready(); tg.expand(); }
 
 const $ = (s) => document.querySelector(s);
 const state = { me: null, page: "stock", rows: [], docs: [], returns: { waiting: [], done: [], skipped: [], utilized: [] },
-  rtab: "new", ip: "", rshop: "", since: "", dash: {}, warehouse: "", q: "", status: "all", category: "", sort: "name", dir: 1,
-  shop: "", acc: "", inv: "date", invQ: "", view: localStorage.getItem("sklad-view") || "cards", limit: 60 };
+  rtab: "new", since: "", dash: {}, warehouse: "", q: "", status: "all", category: "", sort: "name", dir: 1,
+  shops: [], accs: [], inv: "trips", invQ: "", view: localStorage.getItem("sklad-view") || "cards", limit: 60 };
 
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -77,8 +77,9 @@ async function request(path, body) {
 // ---------------------------------------------------------------- dialog
 const dialog = $("#dialog");
 function openDialog(title, ...content) {
-  dialog.replaceChildren(h("div", { class: "head" }, h("h1", null, title),
-    h("button", { class: "btn close", type: "button", onclick: closeDialog, "aria-label": "Закрыть", title: "Закрыть" }, "✕")), ...content.filter(Boolean));
+  // the cross stands outside the window: it does not scroll away and does not lie on the text
+  dialog.replaceChildren(h("button", { class: "close", type: "button", onclick: closeDialog, "aria-label": "Закрыть", title: "Закрыть" }, "✕"),
+    h("div", { class: "sheet" }, h("h1", null, title), ...content.filter(Boolean)));
   if (!dialog.open) { dialog.showModal(); FX.opened(dialog); }
 }
 function closeDialog() { stopScan(); dialog.close(); }
@@ -224,25 +225,57 @@ function searchPick(options, value, onPick, label) {
   return box;
 }
 
-function ipPicker(redraw) {
-  const accounts = accountNames();
-  if (!accounts.length) return null;
-  const owner = atLeast("owner");
-  if (!owner) state.acc = "";
-  if (state.acc && !accounts.includes(state.acc)) { state.acc = ""; state.shop = ""; }
-  const shops = [...new Set(state.rows.flatMap((r) => (r.uz || []).filter((u) => !state.acc || u[0] === state.acc).map((u) => u[1])))].sort();
-  if (state.shop && !shops.includes(state.shop)) state.shop = "";
-  const list = (label, options, value, set) => {
-    const el = select(options, value, (e) => { set(e.target.value); state.limit = 60; redraw(); });
-    el.setAttribute("aria-label", label);
-    return el;
-  };
-  return h("div", { class: "picker" },
-    owner ? list("ИП", [["", "Все ИП"], ...accounts.map((a) => [a, a])], state.acc, (v) => { state.acc = v; state.shop = ""; }) : null,
-    searchPick([["", "Все магазины"], ...shops.map((x) => [x, x])], state.shop, (e) => { state.shop = e.target.value; state.limit = 60; redraw(); }, "Магазин"));
+// one list with checkboxes; it is applied when it closes, so several can be ticked in peace
+function multiPick(all, options, chosen, apply) {
+  const ticked = new Set(chosen), boxes = [];
+  const title = h("span", null, !chosen.length ? all : chosen.length === 1 ? chosen[0] : `${tr("Выбрано")}: ${chosen.length}`);
+  const rows = options.map((name) => {
+    const box = h("input", { type: "checkbox", checked: ticked.has(name), onchange: () => { if (box.checked) ticked.add(name); else ticked.delete(name); } });
+    boxes.push(box);
+    return h("label", { class: "check" }, box, h("span", null, name));
+  });
+  const find = options.length > 7 ? h("input", { type: "search", placeholder: "Начните вводить название", "aria-label": all, oninput: () => {
+    const q = find.value.trim().toLowerCase();
+    rows.forEach((r, i) => { r.hidden = !options[i].toLowerCase().includes(q); });
+  } }) : null;
+  const el = h("details", { class: "multi" + (chosen.length ? " on" : "") }, h("summary", null, title),
+    h("div", { class: "multibox" }, find, h("div", { class: "multilist" }, rows),
+      h("div", { class: "foot" }, h("button", { class: "btn", type: "button", onclick: () => { ticked.clear(); boxes.forEach((b) => { b.checked = false; }); el.open = false; } }, "Сбросить"),
+        h("button", { class: "btn primary", type: "button", onclick: () => { el.open = false; } }, "Готово"))));
+  el.addEventListener("toggle", () => {
+    if (el.open || !el.isConnected) return;
+    const next = options.filter((name) => ticked.has(name));
+    if (next.join("|") !== chosen.join("|")) apply(next);
+  });
+  el.addEventListener("keydown", (e) => { if (e.key === "Escape") { el.open = false; el.querySelector("summary").focus(); } });
+  return el;
 }
-const picked = () => Boolean(state.acc || state.shop); // an IP, or for the staff just a shop
-const mine = (u) => (!state.acc || u[0] === state.acc) && (!state.shop || u[1] === state.shop);
+document.addEventListener("pointerdown", (e) => {
+  document.querySelectorAll("details.multi[open]").forEach((el) => { if (!el.contains(e.target)) el.open = false; });
+});
+
+// rows: take the names from these rows instead of the stock (returns also have shops without goods)
+function ipPicker(redraw, rows) {
+  const pairs = rows ? rows.map((r) => [r.account, r.shop]) : state.rows.flatMap((r) => r.uz || []);
+  const owner = atLeast("owner"), names = (list) => [...new Set(list.filter(Boolean))].sort();
+  const accounts = names([...accountNames(), ...pairs.map((u) => u[0])]);
+  if (!owner) state.accs = [];
+  if (!accounts.length && !pairs.length) return null;
+  const shops = names(pairs.filter((u) => chosenBy(state.accs, u[0])).map((u) => u[1]));
+  const all = names([...shops, ...state.shops]);
+  return h("div", { class: "picker" },
+    owner ? multiPick("Все ИП", accounts, state.accs, (next) => {
+      state.accs = next; state.limit = 60;
+      const own = new Set(state.rows.flatMap((r) => r.uz || []).filter((u) => chosenBy(next, u[0])).map((u) => u[1]));
+      state.shops = state.shops.filter((s) => own.has(s)); // a shop of another IP would hide everything
+      redraw();
+    }) : null,
+    multiPick("Все магазины", all, state.shops, (next) => { state.shops = next; state.limit = 60; redraw(); }));
+}
+const chosenBy = (list, value) => !list.length || list.includes(value);
+const picked = () => state.accs.length + state.shops.length > 0; // some IPs, or for the staff just shops
+const mine = (u) => chosenBy(state.accs, u[0]) && chosenBy(state.shops, u[1]);
+const inIp = (x) => chosenBy(state.accs, x.account) && chosenBy(state.shops, x.shop); // the same for any row with an IP and a shop
 // products of the chosen IP or shop, with the Uzum numbers of that IP or shop only
 function scoped() {
   if (!picked()) return state.rows;
@@ -330,6 +363,8 @@ function skuName(r, group) {
   return group.items.length > 1 && r.name.startsWith(prefix) ? r.name.slice(prefix.length) : r.name;
 }
 const chip = (text, cls = "") => h("span", { class: "tag " + cls }, text);
+// Uzum gives the price of one day; the seller thinks in months
+const paidText = (day) => `💰 ${num(day)} ${tr("в день")} / ${num(day * 30)} ${tr("за 30 дней")}`;
 function groupCard(g, onclick, extra) {
   return h("button", { type: "button", class: "item", onclick },
     thumb(g.image, g.name), h("b", null, g.name),
@@ -338,7 +373,7 @@ function groupCard(g, onclick, extra) {
       g.uzum ? chip("Uzum " + num(g.fbo), g.fbo > 0 ? "blue" : "") : null,
       g.fbs > 0 ? chip("FBS " + num(g.fbs)) : null,
       g.inbound > 0 ? chip("в пути " + num(g.inbound), "amber") : null,
-      g.paid > 0 ? chip("💰 " + tr("платное хранение") + " " + num(g.paid), "red") : null),
+      g.paid > 0 ? chip(paidText(g.paid), "red") : null),
     g.sold > 0 ? h("span", { class: "sub" }, `продано за 30 дней: ${num(g.sold)}`) : null, extra || null);
 }
 function stockCards() {
@@ -561,6 +596,7 @@ function newDoc(choice, preset) {
     return openDialog("Что случилось с товаром?", ...KINDS.filter((k) => atLeast(k[3]) && (k[0] !== "transfer" || state.me.warehouses.length > 1)).map(([v, title, about]) =>
       h("button", { class: "btn choice", type: "button", onclick: () => newDoc(v) }, h("b", null, title), h("span", { class: "sub" }, about))));
   }
+  if (choice === "supply") return orderForm(null, null);
   const kind = choice === "arrive" ? "supply" : choice;
   const lines = new Map();
   for (const p of preset || []) if (p.row) lines.set(p.row.id, { row: p.row, qty: p.qty, cny: p.cny || "" });
@@ -589,7 +625,7 @@ function newDoc(choice, preset) {
   const comment = h("textarea");
   const list = h("div");
   const grid = h("div", { class: "cards chooser" });
-  const shop = select([["", "Все магазины"], ...shopNames().map((s) => [s, s])], state.shop, () => { shown = 30; opened = null; drawGrid(); });
+  const shop = select([["", "Все магазины"], ...shopNames().map((s) => [s, s])], state.shops.length === 1 ? state.shops[0] : "", () => { shown = 30; opened = null; drawGrid(); });
   const search = h("input", { type: "search", placeholder: "Название, артикул, штрихкод или магазин", "aria-label": "Найти товар" });
   const host = h("div");
   const taking = ["ship", "transfer", "writeoff"].includes(kind); // only what we have can be taken
@@ -755,7 +791,7 @@ function docCard(d) {
 }
 
 async function act(d, action, button) {
-  if (d.type === "supply" && action === "receive") return receiveForm(d);
+  if (d.type === "supply" && action === "receive") return arriveForm(d, null);
   if (action === "deliver" && !confirm(`Закрыть отгрузку №${d.id} без приёмки Uzum?`)) return;
   if (action === "cancel" && !confirm("Отменить операцию №" + d.id + "?")) return;
   button.disabled = true;
@@ -764,29 +800,18 @@ async function act(d, action, button) {
   refresh();
 }
 
-function receiveForm(d) {
-  const inputs = d.lines.map((l) => ({ line: l,
-    good: h("input", { type: "number", min: "0", inputmode: "numeric", value: l.qty, "aria-label": "Годные: " + l.name }),
-    bad: h("input", { type: "number", min: "0", inputmode: "numeric", placeholder: "0", "aria-label": "Брак: " + l.name }) }));
-  const rest = h("input", { type: "checkbox", style: "width:auto;min-height:0", checked: true });
-  const money = atLeast("owner") && d.lines.some((l) => l.price_cny > 0);
-  const cargo = h("input", { type: "number", min: "0", step: "any", inputmode: "decimal", value: d.cargo_usd || "", placeholder: "0" });
-  openDialog("Приёмка поставки №" + d.id,
-    money ? field("Карго за всю партию, $ (делится на все штуки)", cargo) : null,
-    h("div", { class: "line three sub" }, h("span", null, "Товар (ожидали)"), h("span", null, "Годные"), h("span", null, "Брак")),
-    ...inputs.map((i) => h("div", { class: "line three" }, h("div", null, i.line.name, h("span", { class: "sub" }, "ожидали " + num(i.line.qty))), i.good, i.bad)),
-    h("label", null, rest, " Чего не хватает, оставить «в пути»"),
-    submit("Принять на склад", async () => {
-      await api("/api/doc/act", { id: d.id, action: "receive", keep_rest: rest.checked, ...(money ? { cargo_usd: cargo.value } : {}),
-        lines: inputs.map((i) => ({ line_id: i.line.id, done_qty: i.good.value || 0, defect_qty: i.bad.value || 0 })) });
-      closeDialog(); toast("Товар принят. Разложите его в разделе «Коробки»"); refresh();
-    }));
-}
-
 function docsPage(title, items, emptyText, canAdd) {
   return [h("div", { class: "head" }, h("h1", null, title),
     canAdd ? h("button", { class: "btn primary", type: "button", onclick: () => newDoc() }, "Приход / расход") : null),
     items.length ? items.map(docCard) : h("div", { class: "card empty" }, emptyText)];
+}
+
+// open operations and shortages: a shortage hangs here until its reason is written and it is closed
+async function tasksPage() {
+  const { items } = await api("/api/shortages").catch(() => ({ items: [] }));
+  const open = state.docs.filter((d) => ["planned", "transit", "sent", "pending"].includes(d.status));
+  const [head, list] = docsPage("Задания", open, "Открытых заданий нет.", true);
+  return [head, ...items.map(shortCard), items.length && !open.length ? null : list];
 }
 
 // ---------------------------------------------------------------- returns
@@ -892,15 +917,9 @@ function returnsPage() {
     ["sorting", "Сортировка", R.sorting || []], ["done", "Принятые", R.done], ["utilized", "Утилизированы Uzum", R.utilized || []],
     ["here", "Утилизированы у нас", R.here || []]];
   const all = tabs.flatMap((t) => t[2]);
-  const names = (rows, key) => [...new Set(rows.map((r) => r[key]).filter(Boolean))].sort();
-  if (!atLeast("owner")) state.ip = "";
-  const match = (r) => (!state.ip || r.account === state.ip) && (!state.rshop || r.shop === state.rshop);
+  const match = inIp;
   const current = tabs.find((t) => t[0] === state.rtab) || tabs[0];
   const items = current[2].filter(match);
-  const ip = select([["", "Все ИП"], ...names(all, "account").map((n) => [n, n])], state.ip,
-    (e) => { state.ip = e.target.value; state.rshop = ""; render(); });
-  const shop = select([["", "Все магазины"], ...names(all.filter((r) => !state.ip || r.account === state.ip), "shop").map((n) => [n, n])],
-    state.rshop, (e) => { state.rshop = e.target.value; render(); });
   const about = { new: "Uzum вернул эти товары, они ещё не разобраны.", processing: "Их сейчас разбирают. После подсчёта нажмите «Принять на склад».",
     done: "Уже приняты: товар добавлен в «Мой склад».", skip: "Эти возвраты решили не принимать. Остатки по ним не менялись.",
     utilized: "Uzum уничтожил эти товары, принять их нельзя. Список только для сведения.",
@@ -909,7 +928,7 @@ function returnsPage() {
   return [
     h("div", { class: "head" }, h("h1", null, "Возвраты")),
     uzumLine(),
-    h("div", { class: "filters" }, atLeast("owner") ? ip : null, shop),
+    ipPicker(render, all),
     h("div", { class: "actions view" }, tabs.map(([id, label, list]) => h("button", { type: "button", class: "btn" + (id === current[0] ? " primary" : ""),
       onclick: () => { state.rtab = id; render(); } }, `${label} (${list.filter(match).length})`))),
     h("p", { class: "sub" }, about[current[0]]),
@@ -1016,7 +1035,7 @@ function importForm(costs) {
 const PAGES = [["stock", "Остатки"], ["transit", "Товары в пути"], ["invoices", "Накладные"], ["lost", "Потеряшки", "senior"], ["boxes", "Коробки"], ["returns", "Возвраты"], ["labels", "Этикетки", null, true],
   ["history", "История", null, true],
   ["cost", "Себестоимость", "owner", true], ["tasks", "Задания"], ["reports", "Отчёты", "owner"], ["more", "Ещё", "owner"]];
-const MANAGER_PAGES = ["stock", "transit", "invoices", "lost", "returns", "reports", "more"];
+const MANAGER_PAGES = ["stock", "transit", "invoices", "lost", "returns", "tasks", "reports", "more"];
 const canSee = (p) => role() === "manager" ? MANAGER_PAGES.includes(p[0]) : !p[2] || atLeast(p[2]);
 // a narrow menu and a dark theme, remembered on this device
 const prefer = (key) => { try { return localStorage.getItem(key) === "1"; } catch { return false; } };
@@ -1044,15 +1063,15 @@ async function render() {
   if (state.me && !PAGES.some((p) => p[0] === state.page && canSee(p))) state.page = "stock";
   drawNav();
   // the appearing is for a new screen only, not for every quiet update
-  const view = [state.page, state.inv, state.acc, state.shop].join("|");
+  const view = [state.page, state.inv, ...state.accs, ...state.shops].join("|");
   const fresh = view !== shownView;
   const waiting = fresh ? setTimeout(() => { if (mine === drawing) $("#main").replaceChildren(FX.skeleton()); }, 200) : 0;
   let content;
   try {
     if (state.page === "stock") content = stockPage();
-    else if (state.page === "tasks") content = docsPage("Задания", state.docs.filter((d) => ["planned", "transit", "sent", "pending"].includes(d.status)), "Открытых заданий нет.", true);
+    else if (state.page === "tasks") content = await tasksPage();
     else if (state.page === "returns") content = returnsPage();
-    else if (state.page === "transit") content = transitPage();
+    else if (state.page === "transit") content = await transitPage();
     else if (state.page === "lost") content = await lostPage();
     else if (state.page === "invoices") content = await invoicesPage();
     else if (state.page === "labels") content = await labelsPage();
@@ -1144,7 +1163,7 @@ function gate(message) {
 // Other people work at the same time: update quietly, but never under someone's fingers.
 let signature = "";
 setInterval(async () => {
-  if (!state.me || document.hidden || dialog.open || ["INPUT", "SELECT"].includes(document.activeElement?.tagName) || ["more", "money", "reports"].includes(state.page)) return;
+  if (!state.me || document.hidden || dialog.open || document.querySelector("details.multi[open], main details[open]") || ["INPUT", "SELECT"].includes(document.activeElement?.tagName) || ["more", "money", "reports"].includes(state.page)) return;
   try {
     const [docs, returns] = await Promise.all([api("/api/docs"), api("/api/returns")]);
     const next = JSON.stringify([docs.docs.map((d) => [d.id, d.status]), returns.waiting.map((r) => [r.id, r.status])]);
@@ -1159,6 +1178,15 @@ setInterval(async () => {
   // the bot's button «Создать поставку» opens the site on that screen
   const want = Number(new URLSearchParams(location.search).get("invoice"));
   if (want) { go("invoices"); newSupply(want); }
+  // the bot's button «Проверить» under a recognised screenshot
+  const order = Number(new URLSearchParams(location.search).get("order"));
+  if (order && boss()) {
+    go("transit");
+    try {
+      const { drafts, rates } = await api("/api/transit"), draft = drafts.find((d) => d.id === order);
+      if (draft) orderForm(draft, rates); else toast("Эта заявка уже подтверждена или удалена");
+    } catch (e) { toast(e.message); }
+  }
   drawBanner();
   flushQueue();
 })();

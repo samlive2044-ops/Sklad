@@ -69,6 +69,12 @@ CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, at INTEGER, user_id INTEGER, doc_id INTEGER, text TEXT);
 CREATE TABLE IF NOT EXISTS outbox (      -- group notifications waiting to be sent by the bot
     id INTEGER PRIMARY KEY, at INTEGER, text TEXT, sent INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS order_drafts (  -- orders from China read from a screenshot, not confirmed yet
+    id INTEGER PRIMARY KEY, created_at INTEGER, created_by INTEGER, photo TEXT DEFAULT '', status TEXT DEFAULT 'new',
+    note TEXT DEFAULT '', data TEXT DEFAULT '{}', doc_id INTEGER);
+CREATE TABLE IF NOT EXISTS auto_invoices (  -- invoices approved with one button, made in Uzum one by one
+    id INTEGER PRIMARY KEY, day TEXT, shop_id INTEGER, items TEXT, status TEXT DEFAULT 'wait', note TEXT DEFAULT '',
+    tries INTEGER DEFAULT 0, next_at INTEGER DEFAULT 0, created_at INTEGER, created_by INTEGER, number TEXT DEFAULT '', token TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX IF NOT EXISTS moves_pw ON moves(product_id, warehouse_id);
 CREATE INDEX IF NOT EXISTS lines_doc ON doc_lines(doc_id);
@@ -78,10 +84,13 @@ CREATE INDEX IF NOT EXISTS lines_doc ON doc_lines(doc_id);
 COLUMNS = {  # added after version 1: CREATE TABLE above does not change a table that already exists
     "uzum_invoices": ["slot INTEGER DEFAULT 0", "stock TEXT DEFAULT ''", "raw TEXT DEFAULT ''",
                       "act_state INTEGER DEFAULT 0", "act_tries INTEGER DEFAULT 0", "act_at INTEGER DEFAULT 0",
-                      "short_state INTEGER DEFAULT 0", "short_note TEXT DEFAULT ''"],
+                      "short_state INTEGER DEFAULT 0", "short_note TEXT DEFAULT ''", "made_by TEXT DEFAULT ''",
+                      "auto INTEGER DEFAULT 0", "burn TEXT DEFAULT ''", "burn_day TEXT DEFAULT ''"],
     "products": ["price INTEGER DEFAULT 0", "photo TEXT DEFAULT ''", "cost_cny REAL DEFAULT 0",
-                 "cost_usd REAL DEFAULT 0", "comm_pct REAL DEFAULT 0"],
-    "docs": ["partner_id INTEGER", "rate_cny REAL DEFAULT 0", "rate_usd REAL DEFAULT 0", "cargo_usd REAL DEFAULT 0"],
+                 "cost_usd REAL DEFAULT 0", "comm_pct REAL DEFAULT 0", "per_box INTEGER DEFAULT 0"],
+    "docs": ["partner_id INTEGER", "rate_cny REAL DEFAULT 0", "rate_usd REAL DEFAULT 0", "cargo_usd REAL DEFAULT 0",
+             "total_cny REAL DEFAULT 0", "card TEXT DEFAULT ''", "batch_no INTEGER DEFAULT 0", "ordered TEXT DEFAULT ''",
+             "arrived_at TEXT DEFAULT ''", "shot TEXT DEFAULT ''", "arrive_photo TEXT DEFAULT ''"],
     "doc_lines": ["price INTEGER DEFAULT 0", "cost INTEGER DEFAULT 0", "price_cny REAL DEFAULT 0", "cargo_usd REAL DEFAULT 0"],
     "uzum_skus": ["image TEXT DEFAULT ''", "barcode TEXT DEFAULT ''", "sku_title TEXT DEFAULT ''",
                   "product_title TEXT DEFAULT ''", "listed INTEGER DEFAULT 0",
@@ -98,7 +107,7 @@ COLUMNS = {  # added after version 1: CREATE TABLE above does not change a table
                      "sort_state TEXT DEFAULT ''", "util_doc INTEGER", "act_photo TEXT DEFAULT ''",
                      "act_ok INTEGER DEFAULT 0", "warned TEXT DEFAULT ''"],
     "users": ["lang TEXT DEFAULT ''"],
-    "outbox": ["kind TEXT DEFAULT ''", "tries INTEGER DEFAULT 0", "next_at INTEGER DEFAULT 0"],
+    "outbox": ["kind TEXT DEFAULT ''", "tries INTEGER DEFAULT 0", "next_at INTEGER DEFAULT 0", "opts TEXT DEFAULT ''"],
 }
 
 

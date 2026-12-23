@@ -18,13 +18,19 @@ PROMPT = (
     '"qty": whole number of pieces, "price_cny": price of ONE piece in yuan}], "total_cny": total in yuan or 0}. '
     "Do not invent positions that are not on the screenshot."
 )
+CATALOG_PROMPT = (
+    "\nThe screenshot may also be a chat (WeChat) with an order. For every position add \"product_id\": the number of the same "
+    "product from the list of OUR goods below (compare the kind of the product, the colour, the size and the picture; our names are "
+    "Russian), or 0 if none of them clearly fits. Never guess.\nOUR goods, one per line: product_id|name|colour and size|shop\n"
+)
 
 
 def enabled() -> bool:
     return bool(os.environ.get("GEMINI_API_KEY", "").strip())
 
 
-def parse_answer(answer: dict) -> list[dict]:
+def parse_answer(answer: dict, ids: set | None = None) -> list[dict]:
+    """ids: our products the model was allowed to choose from; any other number is dropped."""
     try:
         text = answer["candidates"][0]["content"]["parts"][0]["text"]
         data = json.loads(text.strip().removeprefix("```json").removesuffix("```"))
@@ -33,7 +39,10 @@ def parse_answer(answer: dict) -> list[dict]:
     except (KeyError, IndexError, ValueError, TypeError, AttributeError):
         raise SkladError("ИИ не смог прочитать скриншот. Впишите товары вручную.") from None
     out = []
-    for item in (data.get("items") or [])[:60]:
+    items = data.get("items")
+    for item in (items if isinstance(items, list) else [])[:60]:
+        if not isinstance(item, dict):
+            continue
         try:
             qty = max(int(float(item.get("qty") or 0)), 0)
             price = max(round(float(item.get("price_cny") or 0), 2), 0)
@@ -43,18 +52,21 @@ def parse_answer(answer: dict) -> list[dict]:
         if title and qty:
             out.append({"title": title, "variant": " ".join(str(item.get("variant") or "").split())[:80],
                         "qty": qty, "price_cny": price})
+            if ids is not None:
+                found = str(item.get("product_id") or "")
+                out[-1]["product_id"] = int(found) if found.isdigit() and int(found) in ids else None
     if not out:
         raise SkladError("На скриншоте не нашлось товаров с количеством. Впишите вручную.")
     return out
 
 
-async def read_order(image: bytes, mime: str) -> list[dict]:
+async def read_order(image: bytes, mime: str, catalog: str = "", ids: set | None = None) -> list[dict]:
     if not enabled():
         raise SkladError("Чтение скриншотов не подключено: нужен ключ GEMINI_API_KEY в Railway")
-    body = {"contents": [{"parts": [{"text": PROMPT},
+    body = {"contents": [{"parts": [{"text": PROMPT + (CATALOG_PROMPT + catalog if catalog else "")},
                                     {"inline_data": {"mime_type": mime, "data": base64.b64encode(image).decode()}}]}],
             "generationConfig": {"response_mime_type": "application/json", "temperature": 0}}
-    return parse_answer(await _generate(body))
+    return parse_answer(await _generate(body), ids)
 
 
 # ---------------------------------------------------------------- the helper for the staff: a question about the program
@@ -62,8 +74,8 @@ GUIDE = """Программа «Склад»: сайт и Telegram-бот для
 Роли: кладовщик (работает с товаром), старший (принимает, подтверждает, видит отчёты по складу), менеджер (остатки, накладные, возвраты, отчёты), владелец (всё, деньги, себестоимость).
 Разделы:
 - Остатки: поиск по названию, SKU, штрихкоду; плитки «На моих складах», «На Uzum»; карточка товара со всеми SKU. Кнопки «➕ Приход», «📤 Отгрузка», «Другие операции» (перемещение, списание брака, пересчёт). Фильтр по ИП и магазину.
-- Товары в пути: партии из Китая, которые ещё не приехали; «Принятые партии». Владелец видит цену в юанях, карго и себестоимость партии.
-- Накладные: поставки в Uzum. «➕ Создать поставку в Uzum» — выбрать магазин, товары, дату. «🤖 Автоплан» предлагает, что везти, по продажам. Карточка накладной: «Где лежит» (коробки и ячейки), «🏷 Этикетки». Если Uzum принял меньше — появляется задание «Недосдача», после разбора нажать «Разобрался».
+- Товары в пути: заказы из Китая. Владелец или менеджер нажимает в боте «📷 Заказ из Китая» и шлёт скриншот; заявка появляется в «Ждёт проверки», её подтверждают ✓ или удаляют ✕. Можно добавить и руками: «➕ Добавить заказ». Нажмите на строку, чтобы открыть партию. «Товар приехал»: впишите, сколько пришло по каждому цвету, товар сам попадёт в «Мой склад». Ошиблись в количестве после приёмки: откройте партию, «Изменить по факту». Юани, курсы и карго вписывают владелец и менеджер.
+- Накладные: поставки в Uzum. Вкладка «Рейсы»: программа сама собирает накладные всех магазинов в рейсы, владелец или менеджер нажимает «✅ Создать всё». Когда товар увезли, нажмите «🚚 Машина уехала»: товар спишется со склада. Путь товара: В пути → Мой склад → Едет на Uzum → Uzum. Вкладка «Накладные»: «➕ Создать поставку в Uzum» вручную и один поиск по товару, магазину, SKU и последним 4 цифрам штрихкода. Если Uzum принял меньше, появляется задание «Недосдача»: любой сотрудник пишет причину, закрывает старший, менеджер или владелец. Накладная скоро, а товара нет: в группе вопрос «Ждём» или «Отменить».
 - Потеряшки: товар, который должен быть у Uzum, но его нет (сверка по накладным), и платное хранение.
 - Коробки: товар в коробках с номерами, расформировать коробку.
 - Возвраты: вкладки Новые → В обработке → Сортировка → Принятые → Утилизированы Uzum → Утилизированы у нас. Выбрать дату выдачи, «Принять на склад», посчитать годные и брак. Брак: «🗑 Утилизировать брак» или «Оставить в браке». «📷 Фото акта» — владелец одобряет акт. Бот предупреждает, когда возврат скоро уйдёт в платное хранение.
@@ -124,6 +136,6 @@ async def _generate(body: dict) -> dict:
                 if r.status != 200:
                     problem = ((answer or {}).get("error") or {}).get("message", "")[:200]
                     raise SkladError(f"Gemini ответил ошибкой {r.status}: {problem}")
-    except aiohttp.ClientError:
+    except (aiohttp.ClientError, TimeoutError):
         raise SkladError("Нет связи с Gemini, попробуйте ещё раз") from None
     return answer
