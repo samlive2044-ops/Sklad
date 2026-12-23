@@ -11,6 +11,8 @@ import aiohttp
 from .core import SkladError
 
 URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+# Google closes old models: the next one is tried when a model is gone (404)
+MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
 PROMPT = (
     "This is a screenshot of an order on 1688.com or another Chinese wholesale site. "
     "List every ordered position. Answer only JSON: "
@@ -29,10 +31,15 @@ def enabled() -> bool:
     return bool(os.environ.get("GEMINI_API_KEY", "").strip())
 
 
+def _text(answer: dict) -> str:
+    """The answer without the model's own thoughts, which may come as separate parts."""
+    return "".join(p.get("text", "") for p in answer["candidates"][0]["content"]["parts"] if not p.get("thought"))
+
+
 def parse_answer(answer: dict, ids: set | None = None) -> list[dict]:
     """ids: our products the model was allowed to choose from; any other number is dropped."""
     try:
-        text = answer["candidates"][0]["content"]["parts"][0]["text"]
+        text = _text(answer)
         data = json.loads(text.strip().removeprefix("```json").removesuffix("```"))
         if not isinstance(data, dict):
             raise TypeError
@@ -65,7 +72,7 @@ async def read_order(image: bytes, mime: str, catalog: str = "", ids: set | None
         raise SkladError("Чтение скриншотов не подключено: нужен ключ GEMINI_API_KEY в Railway")
     body = {"contents": [{"parts": [{"text": PROMPT + (CATALOG_PROMPT + catalog if catalog else "")},
                                     {"inline_data": {"mime_type": mime, "data": base64.b64encode(image).decode()}}]}],
-            "generationConfig": {"response_mime_type": "application/json", "temperature": 0}}
+            "generationConfig": {"response_mime_type": "application/json"}}
     return parse_answer(await _generate(body), ids)
 
 
@@ -100,7 +107,7 @@ HELP_LIMIT = 40  # questions per person per day
 
 def help_answer(answer: dict, pages: dict) -> dict:
     try:
-        text = answer["candidates"][0]["content"]["parts"][0]["text"]
+        text = _text(answer)
         data = json.loads(text.strip().removeprefix("```json").removesuffix("```"))
         reply = str(data.get("answer") or "").strip()
     except (KeyError, IndexError, ValueError, TypeError, AttributeError):
@@ -122,20 +129,24 @@ async def ask(question: str, selected: str, page: str, lang: str, pages: dict) -
                                 pages=", ".join(f"{k}: {v}" for k, v in pages.items()), page=pages.get(page, page or "—"))
     asked = (f"Выделенный текст на странице: «{selected}»\n" if selected else "") + f"Вопрос: {question or 'Что это значит и что делать?'}"
     body = {"system_instruction": {"parts": [{"text": prompt}]}, "contents": [{"role": "user", "parts": [{"text": asked}]}],
-            "generationConfig": {"response_mime_type": "application/json", "temperature": 0.2, "maxOutputTokens": 700}}
+            "generationConfig": {"response_mime_type": "application/json", "maxOutputTokens": 1500}}
     return help_answer(await _generate(body), pages)
 
 
 async def _generate(body: dict) -> dict:
     key = os.environ.get("GEMINI_API_KEY", "").strip()
-    model = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-2.5-flash"
+    chosen = os.environ.get("GEMINI_MODEL", "").strip()
+    models = list(dict.fromkeys(([chosen] if chosen else []) + list(MODELS)))
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
-            async with session.post(URL.format(model=model), json=body, headers={"x-goog-api-key": key}) as r:
-                answer = await r.json(content_type=None)
-                if r.status != 200:
+            for model in models:
+                async with session.post(URL.format(model=model), json=body, headers={"x-goog-api-key": key}) as r:
+                    answer = await r.json(content_type=None)
+                    if r.status == 200:
+                        return answer
                     problem = ((answer or {}).get("error") or {}).get("message", "")[:200]
-                    raise SkladError(f"Gemini ответил ошибкой {r.status}: {problem}")
+                    if r.status != 404:
+                        break
+            raise SkladError(f"Gemini ответил ошибкой {r.status}: {problem}")
     except (aiohttp.ClientError, TimeoutError):
         raise SkladError("Нет связи с Gemini, попробуйте ещё раз") from None
-    return answer
