@@ -7,7 +7,7 @@ if (initData) { tg.ready(); tg.expand(); }
 const $ = (s) => document.querySelector(s);
 const state = { me: null, page: "stock", rows: [], docs: [], returns: { waiting: [], done: [], skipped: [], utilized: [] },
   rtab: "new", since: "", dash: {}, warehouse: "", q: "", status: "all", category: "", sort: "name", dir: 1,
-  shops: [], accs: [], inv: "trips", invQ: "", view: localStorage.getItem("sklad-view") || "cards", limit: 60 };
+  shops: [], accs: [], inv: "", invQ: "", view: localStorage.getItem("sklad-view") || "cards", limit: 60 };
 
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -159,7 +159,7 @@ async function scan(host, onCode, look = {}) {
 
 // ---------------------------------------------------------------- pictures
 function noPicture(name, cls) {
-  return h("div", { class: "noimg " + cls, "aria-hidden": "true" }, String(name || "?").trim().slice(0, 1).toUpperCase());
+  return h("div", { class: "noimg " + cls, "aria-hidden": "true" }, (String(name || "").match(/[\p{L}\p{N}]/u) || ["?"])[0].toUpperCase());
 }
 function thumb(src, name, cls = "") {
   if (!src) return noPicture(name, cls);
@@ -806,12 +806,36 @@ function docsPage(title, items, emptyText, canAdd) {
     items.length ? items.map(docCard) : h("div", { class: "card empty" }, emptyText)];
 }
 
-// open operations and shortages: a shortage hangs here until its reason is written and it is closed
+// everything that waits for a person: checks of the day, late invoices, cards to make, goods to pack, shortages, open operations
 async function tasksPage() {
-  const { items } = await api("/api/shortages").catch(() => ({ items: [] }));
+  const t = await api("/api/tasks");
   const open = state.docs.filter((d) => ["planned", "transit", "sent", "pending"].includes(d.status));
   const [head, list] = docsPage("Задания", open, "Открытых заданий нет.", true);
-  return [head, ...items.map(shortCard), items.length && !open.length ? null : list];
+  const part = (title, items) => (items.length ? [h("h2", null, `${tr(title)} (${items.length})`), ...items] : []);
+  const goodsText = (x) => x.items.slice(0, 8).map((i) => `${i.name}: ${num(i.qty)}`).join("; ");
+  const blocks = [
+    ...(t.check ? [h("div", { class: "card supply soon" }, h("div", { class: "head" }, h("b", null, "📋 Проверьте автоматические накладные"),
+      h("span", null, `🔴 ${t.check.red} · 🟠 ${t.check.orange} · 🟡 ${t.check.yellow}`)),
+      h("button", { class: "btn primary", type: "button", onclick: () => { state.inv = "auto"; go("invoices"); } }, "Открыть"))] : []),
+    ...part("Накладные под угрозой", t.late.map(lateCard)),
+    ...part("Впишите дату прихода", t.no_eta.map((x) => h("div", { class: "card head" }, h("b", null, x.title), h("button", { class: "btn", type: "button", onclick: () => go("transit") }, "Открыть")))),
+    ...part("Создать карточку товара", t.cards.map((x) => h("div", { class: "card supply" + (x.days >= 7 ? " soon" : "") },
+      h("div", { class: "chosen" }, thumb(x.image, x.name, "shot"), h("div", { class: "what" }, h("b", null, x.name),
+        h("span", { class: "sub" }, x.items.map((i) => `${i.variant || tr("без цвета")}: ${num(i.qty)}`).join("; ")),
+        h("span", { class: "sub" }, [x.came ? tr("Товар уже на складе") : x.eta ? `${tr("Ждём")} ${shortDate(x.eta)}` : "", `${tr("дней прошло")}: ${x.days}`].filter(Boolean).join(" · ")))),
+      h("p", { class: "sub" }, "Создайте карточку в кабинете Uzum, потом нажмите «Карточка готова» и выберите её SKU."),
+      h("button", { class: "btn primary", type: "button", onclick: () => linkForm(x) }, "✅ Карточка готова")))),
+    ...part("Упаковать товар", t.pack.map((x) => h("div", { class: "card supply" }, h("div", { class: "head" }, h("b", null, `${tr("Упакуйте до")} ${shortDate(x.day)}`), chip(`${num(x.total)} ${tr("шт")}`, "green")),
+      h("p", null, x.title), h("p", { class: "sub" }, goodsText(x))))),
+    ...part("Не списано со склада", t.unsettled.map((x) => h("div", { class: "card supply soon" }, h("b", null, x.title), h("p", { class: "sub" }, goodsText(x)),
+      h("p", null, "Uzum уже принимает товар, а у нас по программе его меньше. Внесите приход или пересчитайте товар: программа спишет сама."),
+      boss() ? h("button", { class: "btn", type: "button", onclick: async () => {
+        if (!confirm("Остаток на складе верный, списывать не нужно?")) return;
+        try { await api("/api/unsettled/drop", { id: x.id }); toast("Задание закрыто"); refresh(); } catch (e) { toast(e.message); }
+      } }, "Остаток верный, не списывать") : null))),
+    ...part("Недосдача", t.short.map(shortCard)),
+  ];
+  return [head, ...blocks, blocks.length && !open.length ? null : list];
 }
 
 // ---------------------------------------------------------------- returns
@@ -1184,7 +1208,7 @@ setInterval(async () => {
     go("transit");
     try {
       const { drafts, rates } = await api("/api/transit"), draft = drafts.find((d) => d.id === order);
-      if (draft) orderForm(draft, rates); else toast("Эта заявка уже подтверждена или удалена");
+      if (draft) orderForm(draft, rates, drafts); else toast("Эта заявка уже подтверждена или удалена");
     } catch (e) { toast(e.message); }
   }
   drawBanner();

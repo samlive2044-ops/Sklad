@@ -613,8 +613,8 @@ class SellerCabinet:
                        invoice_id or -int(time.time() * 1000), shop["account"], shop_id, shop["shop"], number,
                        "CREATED", "Создана из склада", today(), "", total, 0,
                        json.dumps(stored, ensure_ascii=False), 0, 0, doc_id, "new", time_from // 1000, stock["title"])
-                self.sklad.db.run("UPDATE uzum_invoices SET act_state=1, made_by=?, auto=? WHERE shop_id=? AND number=?",
-                                  user["name"], int(bool(data.get("auto"))), shop_id, number)
+                self.sklad.db.run("UPDATE uzum_invoices SET act_state=1, made_by=?, auto=?, batch_id=? WHERE shop_id=? AND number=?",
+                                  user["name"], int(bool(data.get("auto"))), data.get("batch_id"), shop_id, number)
                 self.sklad.event(user["id"], doc_id, f"Создана накладная Uzum №{number or '?'} ({shop['shop']}), {total} шт")
                 from .uzum import _where_text, inv_title
                 products = {r["sku_id"]: r["product_id"] for r in db.q("SELECT sku_id, product_id FROM uzum_skus")}

@@ -75,6 +75,13 @@ CREATE TABLE IF NOT EXISTS order_drafts (  -- orders from China read from a scre
 CREATE TABLE IF NOT EXISTS auto_invoices (  -- invoices approved with one button, made in Uzum one by one
     id INTEGER PRIMARY KEY, day TEXT, shop_id INTEGER, items TEXT, status TEXT DEFAULT 'wait', note TEXT DEFAULT '',
     tries INTEGER DEFAULT 0, next_at INTEGER DEFAULT 0, created_at INTEGER, created_by INTEGER, number TEXT DEFAULT '', token TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS goods_memory (  -- what was on a Chinese screenshot -> our product, confirmed by a person
+    id INTEGER PRIMARY KEY, title TEXT, variant TEXT DEFAULT '', supplier TEXT DEFAULT '', photo TEXT DEFAULT '',
+    product_id INTEGER, kit_to TEXT DEFAULT '', updated_at INTEGER);
+CREATE TABLE IF NOT EXISTS sku_days (  -- sales and the stock on Uzum day by day: the speed is counted from the days in stock
+    sku_id INTEGER, day TEXT, sold INTEGER DEFAULT 0, fbo INTEGER, PRIMARY KEY (sku_id, day));
+CREATE TABLE IF NOT EXISTS sku_own (  -- sales a day typed by hand
+    sku_id INTEGER PRIMARY KEY, daily REAL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX IF NOT EXISTS moves_pw ON moves(product_id, warehouse_id);
 CREATE INDEX IF NOT EXISTS lines_doc ON doc_lines(doc_id);
@@ -85,13 +92,20 @@ COLUMNS = {  # added after version 1: CREATE TABLE above does not change a table
     "uzum_invoices": ["slot INTEGER DEFAULT 0", "stock TEXT DEFAULT ''", "raw TEXT DEFAULT ''",
                       "act_state INTEGER DEFAULT 0", "act_tries INTEGER DEFAULT 0", "act_at INTEGER DEFAULT 0",
                       "short_state INTEGER DEFAULT 0", "short_note TEXT DEFAULT ''", "made_by TEXT DEFAULT ''",
-                      "auto INTEGER DEFAULT 0", "burn TEXT DEFAULT ''", "burn_day TEXT DEFAULT ''"],
+                      "auto INTEGER DEFAULT 0", "burn TEXT DEFAULT ''", "burn_day TEXT DEFAULT ''",
+                      # off: 0 not written off yet, 1 written off, 2 the shelf was counted later, 3 the shelf lacks the goods
+                      "off INTEGER DEFAULT 0", "batch_id INTEGER", "less INTEGER DEFAULT 0", "short_how TEXT DEFAULT ''"],
+    "auto_invoices": ["batch_id INTEGER"],
     "products": ["price INTEGER DEFAULT 0", "photo TEXT DEFAULT ''", "cost_cny REAL DEFAULT 0",
-                 "cost_usd REAL DEFAULT 0", "comm_pct REAL DEFAULT 0", "per_box INTEGER DEFAULT 0"],
+                 "cost_usd REAL DEFAULT 0", "comm_pct REAL DEFAULT 0", "per_box INTEGER DEFAULT 0",
+                 "full_box INTEGER DEFAULT 0", "temp TEXT DEFAULT ''"],  # temp: a new product without an Uzum card yet
     "docs": ["partner_id INTEGER", "rate_cny REAL DEFAULT 0", "rate_usd REAL DEFAULT 0", "cargo_usd REAL DEFAULT 0",
              "total_cny REAL DEFAULT 0", "card TEXT DEFAULT ''", "batch_no INTEGER DEFAULT 0", "ordered TEXT DEFAULT ''",
-             "arrived_at TEXT DEFAULT ''", "shot TEXT DEFAULT ''", "arrive_photo TEXT DEFAULT ''"],
-    "doc_lines": ["price INTEGER DEFAULT 0", "cost INTEGER DEFAULT 0", "price_cny REAL DEFAULT 0", "cargo_usd REAL DEFAULT 0"],
+             "arrived_at TEXT DEFAULT ''", "shot TEXT DEFAULT ''", "arrive_photo TEXT DEFAULT ''",
+             "places INTEGER DEFAULT 0", "kit TEXT DEFAULT ''", "fresh INTEGER DEFAULT 0", "card_said INTEGER DEFAULT 0",
+             "auto_take INTEGER DEFAULT 0", "auto_by INTEGER", "auto_plan TEXT DEFAULT ''", "auto_done INTEGER DEFAULT 0",
+             "eta_asked TEXT DEFAULT ''", "pack_said INTEGER DEFAULT 0"],
+    "doc_lines": ["yuan REAL DEFAULT 0", "price INTEGER DEFAULT 0", "cost INTEGER DEFAULT 0", "price_cny REAL DEFAULT 0", "cargo_usd REAL DEFAULT 0"],
     "uzum_skus": ["image TEXT DEFAULT ''", "barcode TEXT DEFAULT ''", "sku_title TEXT DEFAULT ''",
                   "product_title TEXT DEFAULT ''", "listed INTEGER DEFAULT 0",
                   "uz_product INTEGER", "uz_sku TEXT DEFAULT ''", "sold30 INTEGER",
@@ -126,6 +140,8 @@ class DB:
             for column in columns:
                 if column.split()[0] not in have:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+                    if column.startswith("off "):  # accepted before 7.5: the shelf already lives with it
+                        self.conn.execute("UPDATE uzum_invoices SET off=1 WHERE done=1 OR canceled=1 OR doc_id IS NOT NULL")
         # dates saved before 4.2 as «30.10.2024» sorted by the day of the month: rewritten as 2024-10-30
         for table, column in (("uzum_invoices", "created"), ("uzum_invoices", "accepted_at"),
                               ("uzum_returns", "created"), ("uzum_returns", "paid_from")):

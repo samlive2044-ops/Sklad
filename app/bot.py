@@ -17,7 +17,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButto
                            KeyboardButton, LinkPreviewOptions, MenuButtonWebApp, Message, MessageEntity, ReplyKeyboardMarkup,
                            User, WebAppInfo)
 
-from . import buy, excel, trips, vision
+from . import buy, excel, refill, trips, vision
 from .core import STATUS_NAMES, TOPICS, TZ, Sklad, SkladError, is_boss, today
 from .i18n import tr
 from .tenants import CURRENT
@@ -307,6 +307,7 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
             if not is_boss(user):
                 return await denied(message)
             await reply(message, "Пришлите скриншот заказа с 1688 или из WeChat. Можно несколько по одному.\n"
+                                 "Длинный скриншот лучше прислать файлом, так цифры читаются точнее. Адрес, телефон и паспорт обрежьте.\n"
                                  "Я прочитаю товар, количество и юани. В «Товары в пути» он попадёт только после вашей проверки."
                         + ("" if vision.enabled() else "\n\n⚠️ Чтение скриншотов не подключено: нужен ключ GEMINI_API_KEY в Railway. "
                            "Скриншот сохраню, товар выберете сами."))
@@ -385,7 +386,7 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
             return await reply(message, "Скриншоты заказов присылает владелец или менеджер.")
         file = message.photo[-1] if message.photo else message.document
         if (file.file_size or 0) > 6 * 1024 * 1024:
-            return await reply(message, "Скриншот больше 6 МБ. Пришлите его как фото, а не файлом.")
+            return await reply(message, "Скриншот больше 6 МБ. Обрежьте его или пришлите как фото.")
         await reply(message, "Читаю скриншот, это до минуты…")
         content = (await bot.download(file)).read()
         kinds = {b"\xff\xd8\xff": ("jpg", "image/jpeg"), b"\x89PNG": ("png", "image/png"), b"RIFF": ("webp", "image/webp")}
@@ -396,20 +397,34 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
         name = f"{secrets.token_hex(16)}.{ext}"
         (home / "photos").mkdir(parents=True, exist_ok=True)
         (home / "photos" / name).write_bytes(content)
-        items, problem = [], ""
+        read, problem = {"items": []}, ""
         try:
-            items = await vision.read_order(content, mime, *buy.catalog(sklad))
+            read = await vision.read_order(content, mime, *buy.catalog(sklad))
         except SkladError as e:
             problem = str(e)
-        ids = buy.add_drafts(sklad, user, name, items, problem)
+        ids = buy.add_drafts(sklad, user, name, read, problem)
+        items = read["items"]
         names = {r["id"]: r["name"] for r in sklad.db.q("SELECT id, name FROM products")}
         lines = ["📷 Заказ прочитан. Проверьте и подтвердите:" if items else f"⚠️ {problem}\nСкриншот сохранён. Выберите товар сами:"]
+        if items:
+            goods = sum(i["sum_cny"] or i["qty"] * i["price_cny"] for i in items)
+            parts = f"{sum(i['qty'] for i in items)} шт, товары {goods:g} ¥"
+            if read["delivery_cny"]:
+                parts += f" + доставка {read['delivery_cny']:g} ¥"
+            if read["discount_cny"]:
+                parts += f" − скидка {read['discount_cny']:g} ¥"
+            if read["problems"]:
+                lines.append("⚠️ Не сошлось, проверьте: " + "; ".join(read["problems"][:5]))
+            elif read["total_cny"]:
+                lines.append(f"{parts}. На скриншоте {read['total_cny']:g} ¥, ✅ сошлось")
+            else:
+                lines.append(f"{parts}. Итога на скриншоте не видно, впишите сами")
         for i in items[:20]:
             known = names.get(i.get("product_id"))
             lines.append(f"• {known or '❓ ' + i['title'] + (' ' + i['variant'] if i['variant'] else '')}: {i['qty']} шт"
                          + (f", {i['price_cny']:g} ¥ за штуку" if i["price_cny"] else ""))
         if any(not i.get("product_id") for i in items):
-            lines.append("❓ — не нашёл такого товара в ваших магазинах, выберите его сами.")
+            lines.append("❓ — не нашёл такого товара. На сайте выберите похожий или нажмите «🆕 Новый товар». Я запомню.")
         lang, markup = user.get("lang") or "ru", None
         if public_url.startswith("https://"):
             url = f"{public_url.rstrip('/')}/?order={ids[0]}"
@@ -431,6 +446,34 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
         await state.clear()
         await reply(message, "Спасибо, причина записана.")
 
+    # ---------------- «Приедет вовремя?»: yes, or the new day of arrival
+    @router.callback_query(F.data.startswith("bt:"))
+    async def arrival_pressed(call: CallbackQuery):
+        user = sklad.user_by_tg(call.from_user.id)
+        lang = (user or {}).get("lang") or "ru"
+        if not is_boss(user) or not call.message:
+            return await call.answer(tr("Решает владелец или менеджер", lang), show_alert=True)
+        _, what, doc_id = call.data.split(":")
+        try:
+            if what == "ok":
+                done = f"✅ Приедет вовремя. Ответил: {user['name']}"
+            else:
+                d = sklad.doc(int(doc_id))
+                await call.answer(tr("Меняю дату…", lang))
+                rows = await trips.reschedule(sklad, cabinet if cabinet and cabinet.enabled else None, user, d["id"],
+                                              trips.shift(max(d["eta"] or today(), today()), int(what)))
+                done = "📅 " + "\n".join(rows) + f"\nРешил: {user['name']}"
+        except SkladError as e:
+            try:
+                return await call.answer(tr(str(e), lang)[:190], show_alert=True)
+            except TelegramAPIError:
+                return await call.message.reply(tr(str(e), lang))
+        await call.message.edit_text(f"{call.message.text}\n\n{tr(done, lang)}", link_preview_options=NO_PREVIEW)
+        try:
+            await call.answer()
+        except TelegramAPIError:
+            pass
+
     # ---------------- an invoice whose goods are late: «Ждём» or «Отменить», owner and manager only
     @router.callback_query(F.data.startswith("bn:"))
     async def burning_pressed(call: CallbackQuery):
@@ -450,8 +493,17 @@ def build_bot(sklad: Sklad, token: str, public_url: str, owner_id: int | None, d
                 return await call.answer(tr("До приёмки меньше 48 часов: Uzum возьмёт штраф. Отменить?" if fine
                                             else "Накладная отменится в Uzum, вернуть её нельзя. Отменить?", lang), show_alert=True)
             if what == "n":
-                await call.message.edit_reply_markup(reply_markup=keys(("⏳ Ждём", "w"), ("✕ Отменить", "c")))
+                await call.message.edit_reply_markup(reply_markup=keys(("⏳ Успеем", "w"), ("✕ Отменить", "c"), ("📅 Перенести", "d")))
                 return await call.answer()
+            if what == "d":  # the goods come later: the new day of arrival, the invoices follow it
+                r = sklad.db.one("SELECT d.id, d.eta FROM uzum_invoices i JOIN docs d ON d.id=i.batch_id WHERE i.id=?", int(inv_id))
+                if not r:
+                    return await call.answer(tr("Дату этой накладной поменяйте на сайте: Накладные → Изменить дату", lang), show_alert=True)
+                start = max(r["eta"] or today(), today())
+                await call.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="📅 " + ".".join(reversed(trips.shift(start, n).split("-")[1:])), callback_data=f"bt:{n}:{r['id']}")
+                     for n in (1, 2, 3, 5)]]))
+                return await call.answer(tr("Когда теперь приедет товар?", lang), show_alert=True)
             if what == "w":
                 done = trips.burn_wait(sklad, user, inv_id)
             elif what == "y" and cabinet:
@@ -871,8 +923,11 @@ async def background(bot: Bot | None, sklad: Sklad, owner_id: int | None, data_d
                 await trips.work(sklad, cabinet, 3)
             if now.minute % 10 == 0:
                 trips.burning(sklad)
+                refill.tick(sklad)
             if now.hour >= summary_hour:
                 trips.summary(sklad)
+                refill.morning(sklad)
+                refill.ask_arrival(sklad)
 
         async def messages():
             if bot:

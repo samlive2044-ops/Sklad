@@ -46,7 +46,7 @@ function supplyCard(i, redraw) {
     h("p", null, "📦 ", h("b", null, `${num(i.total)} шт`), i.accepted ? ` · принято ${num(i.accepted)}` : ""),
     supplyGoods(i),
     i.doc_id ? (i.doc_note ? h("p", { class: "sub" }, "📦 " + i.doc_note) : null) : boxesLine(i),
-    h("div", { class: "chips" }, waiting(i) ? stageChip(stageOf(i)) : null, madeBy(i), i.doc_id ? chip(`Списано со склада: отгрузка №${i.doc_id}`) : null),
+    h("div", { class: "chips" }, waiting(i) ? stageChip(i) : null, madeBy(i), i.doc_id ? chip(`Списано со склада: отгрузка №${i.doc_id}`) : i.off === 3 ? chip("📋 Не списано: товара не хватает", "red") : null),
     h("div", { class: "actions" },
       i.state === "waiting" ? h("button", { class: "btn", type: "button", onclick: () => dateForm(i, redraw) }, "🕒 Изменить дату") : null,
       i.state !== "canceled" ? h("button", { class: "btn", type: "button", onclick: () => download("act", i.id) }, "📄 Акт отправки") : null,
@@ -109,10 +109,11 @@ function shortReason(s) {
   }));
 }
 function shortClose(s) {
+  const how = select([["", "выберите"], ["found", "🏠 Нашли у себя: вернуть на склад"], ["lost", "🕳 Потерялось у Uzum: в «Потеряшки»"]], "");
   const note = h("textarea", { rows: "3", maxlength: "300", placeholder: s.note ? "Можно оставить пустым: причина уже записана" : "Что выяснили" });
-  openDialog(s.title, s.note ? h("p", { class: "reason" }, "💬 ", s.note) : null, field("Комментарий", note), submit("Закрыть задание", async () => {
-    await api("/api/shortage/close", { id: s.id, note: note.value });
-    closeDialog(); toast("Задание закрыто"); render();
+  openDialog(s.title, s.note ? h("p", { class: "reason" }, "💬 ", s.note) : null, field("Что выяснили", how), field("Комментарий", note), submit("Закрыть задание", async () => {
+    await api("/api/shortage/close", { id: s.id, note: note.value, how: how.value });
+    closeDialog(); toast("Задание закрыто"); refresh();
   }));
 }
 
@@ -123,7 +124,7 @@ async function invoicesPage() {
   const group = (i) => (owner ? `${i.account} · ${i.shop}` : i.shop);
   const all = r.invoices.filter(inIp);
   const host = h("div");
-  const shortHost = h("div", null, ...short.items.map(shortCard));
+  if (!state.inv || (state.inv === "auto" && !boss())) state.inv = boss() ? "auto" : "date";
   const words = () => state.invQ.trim().toLowerCase();
   const has = (v) => String(v || "").toLowerCase().includes(words());
   // four digits are the end of a barcode, as on the sticker
@@ -132,21 +133,25 @@ async function invoicesPage() {
   const found = (i) => !words() || has(i.shop) || has(i.number) || (owner && has(i.account)) || goodsFound(i).length > 0;
   const tab = (id, label) => h("button", { type: "button", class: "btn" + (state.inv === id ? " primary" : ""),
     "aria-pressed": String(state.inv === id), onclick: () => { state.inv = id; state.invShown = 30; render(); } }, label);
-  let tripRun = 0;
-  const drawTrips = async () => {
-    const run = ++tripRun;
+  let autoRun = 0;
+  const drawAuto = async () => {
+    const run = ++autoRun;
     let content;
-    try { content = await tripsView(new Set(all.filter(found).map((i) => i.id))); } catch (e) { content = [h("div", { class: "error" }, e.message)]; }
-    if (run === tripRun) host.replaceChildren(...content.filter(Boolean));
+    try { content = await autoView(words()); } catch (e) { content = [h("div", { class: "error" }, e.message)]; }
+    if (run === autoRun) host.replaceChildren(...content.filter(Boolean));
   };
+  const lacks = short.items.filter((x) => !picked() || inIp(x));
   const draw = () => {
   clearTimeout(typing);
-  shortHost.hidden = !!words();
-  if (state.inv === "trips" && !words()) { typing = setTimeout(drawTrips, 300); return; }
-  tripRun++;  // a trip answer that is still on its way must not replace what was found
+  if (state.inv === "auto") { typing = setTimeout(drawAuto, 300); return; }
+  autoRun++;  // an answer that is still on its way must not replace another tab
+  if (state.inv === "short") {
+    const mine = lacks.filter((x) => !words() || has(x.title) || has(x.shop) || x.items.some((y) => has(y.name)));
+    return host.replaceChildren(...(mine.length ? mine.map(shortCard) : [h("div", { class: "card empty" }, "Недосдачи нет.")]));
+  }
   const shown = state.invShown || 30;
   const finished = all.filter((i) => !waiting(i) && found(i)).sort((a, b) => finishedDay(b).localeCompare(finishedDay(a)));
-  const queue = open.filter(found);
+  const queue = open.filter((i) => found(i) && (state.inv !== "manual" || !i.auto));
   const count = state.inv === "done" ? finished.length : queue.length;
   const card = (i) => {
     const el = supplyCard(i, render);
@@ -168,7 +173,6 @@ async function invoicesPage() {
     list = [...groups]
       .flatMap(([name, items]) => [h("h2", null, name), ...items.map(card)]);
   } else list = queue.slice(0, shown).map(card);
-  if (state.inv === "trips" && finished.length) list.push(h("h2", null, "Принятые"), ...finished.slice(0, 10).map(card));
   if (count > shown) {
     list.push(h("button", { class: "btn wide", type: "button", onclick: () => { state.invShown = shown + 30; draw(); } },
       `Показать ещё (${num(count - shown)})`));
@@ -186,7 +190,7 @@ async function invoicesPage() {
     "aria-label": "Товар, магазин, SKU или 4 последние цифры штрихкода", oninput: (e) => { state.invQ = e.target.value; state.invShown = 30; draw(); } });
   const ahead = open.filter((i) => i.slot && daysLeft(i.slot) >= 0);
   const soon = ahead.filter((i) => daysLeft(i.slot) <= 4);
-  if (state.inv === "trips" && !words()) await drawTrips(); else draw();
+  if (state.inv === "auto") await drawAuto(); else draw();
   return [
     h("div", { class: "head" }, h("h1", null, "Поставки на склад"),
       h("button", { class: "btn primary", type: "button", onclick: () => newSupply() }, "➕ Создать поставку в Uzum")),
@@ -197,9 +201,8 @@ async function invoicesPage() {
         ahead.length ? h("span", null, `${leftText(daysLeft(ahead[0].slot))} · ${ahead[0].shop}`) : null),
       h("div", { class: "kpi" }, h("span", null, "🔥 В ближайшие 4 дн."), h("strong", null, num(soon.length)),
         h("span", null, `${num(soon.reduce((s, i) => s + i.total, 0))} шт`))),
-    h("div", { class: "actions tabs" }, tab("trips", "🚚 Рейсы"), tab("date", "По дате"), tab("shops", owner ? "По ИП и магазинам" : "По магазинам"), tab("done", "Принятые")),
+    h("div", { class: "actions tabs" }, boss() ? tab("auto", "🤖 Автоматические") : null, tab("manual", "✍️ Ручные"), tab("date", "По дате"), tab("shops", owner ? "По ИП и магазинам" : "По магазинам"), tab("short", `${tr("Недосдача")} (${lacks.length})`), tab("done", "Принятые")),
     uzumLine(), // when it was loaded, what failed, and «Обновить из Uzum»
-    shortHost,
     host,
   ];
 }
@@ -287,8 +290,6 @@ async function newSupply(wantShop, preset, straight) {
     if (!stocks.length) throw new Error("Uzum не предложил ни одного склада для этих товаров");
     const stock = select(stocks.map((s) => [String(s.id), [s.title, s.address].filter(Boolean).join(", ")]), String(stocks[0].id), () => dates());
     const slot = h("select"), token = uid();
-    const wh = select(state.me.warehouses.map((w) => [String(w.id), w.name]), String(state.warehouse || state.me.warehouses[0].id));
-    const off = h("input", { type: "checkbox" }), fill = h("input", { type: "checkbox" });
     const comment = h("input", { maxlength: "200", placeholder: "например, 5 коробок" });
     let askedDates = 0;
     async function dates() {
@@ -307,16 +308,13 @@ async function newSupply(wantShop, preset, straight) {
     body.replaceChildren(
       table(["Товар", "Штук"], [...chosen.values()].map((c) => [c.name, c.qty]), ""),
       field("Склад Uzum", stock), field("Дата и время", slot),
-      h("label", { class: "check" }, off, " Машина уже уехала: сразу списать со своего склада"),
-      state.me.warehouses.length > 1 ? field("С какого склада", wh) : h("span"),
-      atLeast("senior") ? h("label", { class: "check" }, fill, " Товар лежит, но не внесён: внести недостающее") : h("span"),
+      h("p", { class: "sub" }, "Со своего склада товар спишется сам, когда Uzum начнёт его принимать."),
       field("Комментарий", comment),
       h("button", { class: "btn", type: "button", onclick: stepGoods }, "← Назад к товарам"),
       submit("Создать поставку", async () => {
         if (!slot.value) throw new Error("Выберите дату");
         if (!confirm("Создать поставку в Uzum?")) return;
-        const r = await api("/api/cabinet/create", { shop_id: shopId, items, stock_id: stock.value, time_from: slot.value, token,
-          warehouse_id: wh.value, write_off: off.checked, add_missing: fill.checked, comment: comment.value });
+        const r = await api("/api/cabinet/create", { shop_id: shopId, items, stock_id: stock.value, time_from: slot.value, token, comment: comment.value });
         closeDialog();
         toast(r.warning || `Поставка создана: накладная №${r.number || "?"}`);
         state.inv = "date"; state.page = "invoices";
@@ -330,22 +328,6 @@ async function newSupply(wantShop, preset, straight) {
   if (straight && chosen.size) {  // «Создать в кабинете»: straight to the warehouse and the date
     try { await stepDate(); } catch (e) { toast(e.message); }
   }
-}
-
-// ---------------------------------------------------------------- how much of each product Uzum should have
-function autoplanSettings(s) {
-  const input = (v) => h("input", { type: "number", min: "0", inputmode: "numeric", value: v });
-  const f = Object.fromEntries(Object.entries(s).map(([k, v]) => [k, input(v)]));
-  openDialog("На сколько дней продаж везти",
-    field("Запас на Uzum, дней (сколько дней продаж везём)", f.cover_days),
-    field("Не больше дней (дольше лежит — платное хранение)", f.max_days),
-    field("Дорога до склада Uzum и приёмка, дней", f.lead_days),
-    field("Кратно (например, 50 или 60 — по коробкам)", f.round_to),
-    field("Срочно, если товара осталось меньше чем на дней", f.urgent_days),
-    submit("Сохранить", async () => {
-      await api("/api/autoplan/settings", Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value])));
-      closeDialog(); toast("Сохранено"); render();
-    }));
 }
 
 async function dateForm(i, redraw) {

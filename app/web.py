@@ -19,10 +19,10 @@ from aiogram.utils.web_app import safe_parse_webapp_init_data
 
 from . import excel
 from .money import Money
-from .core import (CHANNELS, TOPICS, ROLE_NAMES, STATUS_NAMES, TYPES, Forbidden, Sklad, SkladError, as_int, is_boss, need, today)
-from .uzum import close_shortage, explain_shortage, invoice_facts, invoice_list, lost_goods, paid_storage, shortages
+from .core import (CHANNELS, TOPICS, ROLE_NAMES, STATUS_NAMES, TYPES, Forbidden, Sklad, SkladError, as_int, is_boss, need, need_boss, today)
+from .uzum import close_shortage, explain_shortage, invoice_facts, invoice_list, lost_goods, paid_storage, settle_drop, shortages
 from .cabinet import NOT_SET, CabinetError
-from . import buy, plan, trips, vision
+from . import buy, refill, trips, vision
 from .tenants import CURRENT, Ctx, Live, MAIN, Tenants
 
 log = logging.getLogger("web")
@@ -363,7 +363,20 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
                             content_type="application/javascript", charset="utf-8")
 
     async def dashboard(request):
-        return web.json_response(sklad.dashboard(request["user"]))
+        data = sklad.dashboard(request["user"])
+        data["tasks"] += refill.tasks(sklad, request["user"])["count"]
+        return web.json_response(data)
+
+    async def tasks_get(request):
+        out = refill.tasks(sklad, request["user"])
+        out["short"] = shop_only(request["user"], shortages(sklad, request["user"]))
+        return web.json_response(out)
+
+    def shop_only(u: dict, items: list) -> list:
+        if u["role"] != "owner":  # the staff works with shops, not with legal entities
+            for x in items:
+                x.pop("account", None)
+        return items
 
     async def stock(request):
         wid = request.query.get("warehouse") or None
@@ -538,7 +551,8 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
                                                                 d.get("stock_id"))})
 
     async def cabinet_create(request):
-        return web.json_response(await seller().create(request["user"], await body(request)))
+        # the goods leave our shelf when Uzum begins to accept them, not when the invoice is made
+        return web.json_response(await seller().create(request["user"], {**await body(request), "write_off": False, "auto": False, "batch_id": None}))
 
     async def cabinet_dates(request):
         return web.json_response({"slots": await seller().dates(request["user"], request.query.get("id"))})
@@ -669,11 +683,13 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
     def hide_money(u: dict, d: dict) -> dict:
         """Prices of a batch (yuan, rates, cargo, cost) are for the owner; the manager sees them in the batches only."""
         if u["role"] != "owner" and not (is_boss(u) and d.get("type") == "supply"):
-            for key in ("rate_cny", "rate_usd", "cargo_usd", "total_cny", "shot"):
+            for key in ("rate_cny", "rate_usd", "cargo_usd", "total_cny", "shot", "check"):
                 d.pop(key, None)
             for line in d.get("lines") or []:
-                for key in ("price_cny", "cargo_usd", "cost"):
+                for key in ("price_cny", "cargo_usd", "cost", "yuan"):
                     line.pop(key, None)
+            kit = json.loads(d["kit"] or "[]") if isinstance(d.get("kit"), str) else d.get("kit") or []
+            d["kit"] = [{k: v for k, v in x.items() if k != "yuan"} for x in kit]
         return d
 
     async def docs(request):
@@ -699,22 +715,15 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
     async def lost(request):
         return web.json_response({"lost": lost_goods(sklad, request["user"]), "paid": paid_storage(sklad, request["user"])})
 
-    async def autoplan(request):
-        return web.json_response(plan.build(sklad, request["user"]))
-
-    async def autoplan_settings(request):
-        return web.json_response(plan.save_settings(sklad, request["user"], await body(request)))
-
     async def shortage_list(request):
-        items = shortages(sklad, request["user"])
-        if request["user"]["role"] != "owner":  # the staff works with shops, not with legal entities
-            for x in items:
-                x.pop("account", None)
-        return web.json_response({"items": items})
+        return web.json_response({"items": shop_only(request["user"], shortages(sklad, request["user"]))})
 
     async def shortage_close(request):
         data = await body(request)
-        return web.json_response(close_shortage(sklad, request["user"], data.get("id"), data.get("note")))
+        return web.json_response(close_shortage(sklad, request["user"], data.get("id"), data.get("note"), data.get("how") or ""))
+
+    async def unsettled_drop(request):
+        return web.json_response(settle_drop(sklad, request["user"], (await body(request)).get("id")))
 
     async def batch_save(request):
         data = await body(request)
@@ -734,12 +743,12 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
         rows = sklad.db.q("SELECT id FROM docs WHERE type='supply' AND status IN ('planned','transit') ORDER BY eta='', eta, id")
         came = sklad.db.q("SELECT id FROM docs WHERE type='supply' AND status='received' ORDER BY updated_at DESC, id DESC LIMIT 100")
 
+        linked = refill.links(sklad)
+
         def view(r):
             d = sklad.doc(r["id"])
-            d = hide_money(u, {**d, **buy.card_view(sklad, d), "actions": sklad.actions(u, d)})
-            if u["role"] != "owner":
-                d.pop("account", None)
-            return d
+            d = hide_money(u, {**d, **buy.card_view(sklad, d), "actions": sklad.actions(u, d), "invoices": linked.get(d["id"], [])})
+            return shop_only(u, [d])[0]
         out = {"coming": [view(r) for r in rows], "came": [view(r) for r in came], "drafts": []}
         if is_boss(u):
             out.update(drafts=buy.drafts(sklad, u), rates=buy.last_rates(sklad, u))
@@ -747,15 +756,54 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
 
     async def order_save(request):
         u, data = request["user"], await body(request)
-        d = (buy.edit_order if data.get("id") else buy.confirm_draft if data.get("draft") else buy.create_order)(sklad, u, data)
-        return web.json_response(hide_money(u, d))
+        before = sklad.doc(data["id"]) if data.get("id") else None
+        d = (buy.edit_order if before else buy.confirm_draft if data.get("draft") else buy.create_order)(sklad, u, data)
+        asks = refill.after_edit(sklad, before, d) if before else {"off": [], "move": []}
+        make_ticked()
+        return web.json_response({**hide_money(u, d), "asks": asks})
+
+    def make_ticked():
+        """The tick is the consent: the invoices of ticked batches are made at once if the cabinet is connected."""
+        if refill.make_batches(sklad) and cabinet and cabinet.enabled:
+            work_soon(cabinet)
+
+    def work_soon(ready_cabinet):
+        task = asyncio.create_task(trips.work(sklad, ready_cabinet))
+        making.add(task)  # otherwise the task may be thrown away before it finishes
+        task.add_done_callback(making.discard)
+
+    async def order_item(request):
+        return web.json_response(buy.move_item(sklad, request["user"], await body(request)))
+
+    async def order_link(request):
+        d = buy.link_card(sklad, request["user"], await body(request))
+        make_ticked()
+        return web.json_response({"id": d["id"]})
+
+    async def order_plan(request):
+        return web.json_response(refill.preview(sklad, request["user"], await body(request)))
+
+    async def order_move(request):
+        data = await body(request)
+        return web.json_response({"lines": await trips.reschedule(sklad, cabinet if cabinet and cabinet.enabled else None, request["user"],
+                                                                 data.get("id"), data.get("eta"))})
+
+    async def memory_get(request):
+        return web.json_response({"items": buy.memory_list(sklad, request["user"])})
+
+    async def memory_post(request):
+        return web.json_response(buy.memory_save(sklad, request["user"], await body(request)))
 
     async def order_drop(request):
         buy.delete_draft(sklad, request["user"], (await body(request)).get("draft"))
         return web.json_response({"ok": True})
 
     async def order_arrive(request):
-        return web.json_response(hide_money(request["user"], buy.arrive(sklad, request["user"], await body(request))))
+        d = buy.arrive(sklad, request["user"], await body(request))
+        refill.tick(sklad)
+        if cabinet and cabinet.enabled:
+            work_soon(cabinet)
+        return web.json_response(hide_money(request["user"], d))
 
     async def order_fact(request):
         return web.json_response(hide_money(request["user"], buy.set_fact(sklad, request["user"], await body(request))))
@@ -779,43 +827,43 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
             (photos / name).unlink(missing_ok=True)
             raise
 
-    # ---------------- trips to Uzum
-    async def trips_get(request):
+    # ---------------- automatic invoices
+    async def refill_get(request):
         u = request["user"]
-        out = {"ready": trips.ready(sklad, u)}
-        if is_boss(u):
-            out["plan"] = trips.propose(sklad, u)
-        if u["role"] != "owner":
-            plan_ = out.get("plan") or {"trips": [], "held": []}
-            for x in ([i for t in out["ready"] for i in t["invoices"]] + plan_["held"] +
-                      [y for t in plan_["trips"] for s in t["shops"] for y in (s, *s["items"])]):
-                x.pop("account", None)
+        need_boss(u)
+        out = {**refill.table(sklad, u), "late": refill.late(sklad), "connected": bool(cabinet and cabinet.enabled)}
+        shop_only(u, out["cards"] + [i for c in out["cards"] for i in c["items"]])
         return web.json_response(out)
 
-    async def trips_approve(request):
-        ready_cabinet = seller()  # without a sign-in nothing is approved
-        done = trips.approve(sklad, request["user"], await body(request))
-        task = asyncio.create_task(trips.work(sklad, ready_cabinet))  # the first ones are made at once
-        making.add(task)  # otherwise the task may be thrown away before it finishes
-        task.add_done_callback(making.discard)
+    async def refill_take(request):
+        ready_cabinet = seller()  # without a sign-in nothing is taken
+        done = refill.take(sklad, request["user"], await body(request))
+        work_soon(ready_cabinet)  # the first ones are made at once
         return web.json_response(done)
+
+    async def refill_checked(request):
+        return web.json_response(refill.checked(sklad, request["user"]))
+
+    async def refill_daily(request):
+        data = await body(request)
+        return web.json_response(refill.set_daily(sklad, request["user"], data.get("sku_id"), data.get("daily")))
+
+    async def refill_less(request):
+        return web.json_response(refill.go_with_less(sklad, request["user"], (await body(request)).get("id")))
+
+    async def refill_wait(request):
+        return web.json_response({"text": trips.burn_wait(sklad, request["user"], (await body(request)).get("id"))})
 
     async def trips_queue(request):
         data = await body(request)
         return web.json_response(trips.queue_act(sklad, request["user"], data.get("id"), bool(data.get("again"))))
-
-    async def trips_depart(request):
-        data = await body(request)
-        if not cabinet:
-            raise SkladError("Uzum не подключён")
-        return web.json_response(trips.depart(sklad, cabinet, request["user"], list(data.get("ids") or [])[:300], data.get("warehouse_id")))
 
     async def trips_settings(request):
         return web.json_response(trips.save_settings(sklad, request["user"], await body(request)))
 
     async def per_box(request):
         data = await body(request)
-        return web.json_response({"per_box": trips.set_per_box(sklad, request["user"], list(data.get("ids") or [])[:500], data.get("qty"))})
+        return web.json_response({"per_box": trips.set_per_box(sklad, request["user"], list(data.get("ids") or [])[:500], data.get("qty"), data.get("full"))})
 
     async def helper(request):
         u = request["user"]
@@ -998,11 +1046,14 @@ def build_app(sklad, bot_token: str = "", public_url: str = "", bot_name: str = 
         web.get("/api/boxes", box_list), web.get("/api/box", box_one), web.post("/api/boxes", box_add),
         web.post("/api/box/place", box_place), web.post("/api/box/disband", box_disband), web.post("/api/box/item", box_item), web.get("/api/pick", pick),
         web.get("/api/qr", qr),
-        web.get("/api/rates", rates), web.post("/api/rates", rates_save), web.post("/api/cost", cost_save), web.post("/api/price", price_save), web.post("/api/seasonal", seasonal_save), web.post("/api/batch", batch_save), web.get("/api/batches", batches), web.get("/api/shortages", shortage_list), web.get("/api/autoplan", autoplan), web.get("/api/lost", lost), web.post("/api/help", helper), web.post("/api/autoplan/settings", autoplan_settings), web.post("/api/shortage/close", shortage_close),
+        web.get("/api/rates", rates), web.post("/api/rates", rates_save), web.post("/api/cost", cost_save), web.post("/api/price", price_save), web.post("/api/seasonal", seasonal_save), web.post("/api/batch", batch_save), web.get("/api/batches", batches), web.get("/api/shortages", shortage_list), web.get("/api/tasks", tasks_get), web.post("/api/unsettled/drop", unsettled_drop), web.get("/api/lost", lost), web.post("/api/help", helper), web.post("/api/shortage/close", shortage_close),
         web.post("/api/shortage/reason", shortage_reason), web.get("/api/transit", transit), web.post("/api/order", order_save),
         web.post("/api/order/drop", order_drop), web.post("/api/order/arrive", order_arrive), web.post("/api/order/fact", order_fact),
-        web.post("/api/order/photo", order_photo), web.get("/api/trips", trips_get), web.post("/api/trips/approve", trips_approve),
-        web.post("/api/trips/queue", trips_queue), web.post("/api/trips/depart", trips_depart),
+        web.post("/api/order/photo", order_photo), web.post("/api/order/item", order_item), web.post("/api/order/link", order_link),
+        web.post("/api/order/plan", order_plan), web.post("/api/order/move", order_move), web.get("/api/memory", memory_get), web.post("/api/memory", memory_post),
+        web.get("/api/refill", refill_get), web.post("/api/refill/take", refill_take), web.post("/api/refill/checked", refill_checked),
+        web.post("/api/refill/daily", refill_daily), web.post("/api/refill/less", refill_less), web.post("/api/refill/wait", refill_wait),
+        web.post("/api/trips/queue", trips_queue),
         web.post("/api/trips/settings", trips_settings), web.post("/api/per-box", per_box), web.post("/api/comm", comm_save),
         web.get("/static/i18n.js", page("i18n.js", "application/javascript")), web.get("/static/uz.js", dictionary),
         web.post("/api/lang", language), web.post("/api/card-name", card_name),

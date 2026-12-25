@@ -768,6 +768,7 @@ async function lostPage() {
     h("p", { class: "sub" }, `${tr("Принято Uzum по накладным")} ${num(x.accepted)} − ${tr("продано")} ${num(x.sold)} + ${tr("вернули покупатели")} ${num(x.returned)} − ` +
       `${tr("вернули нам")} ${num(x.back)} ≠ ${tr("сейчас на Uzum")} ${num(x.fbo)} + ${tr("в обработке")} ${num(x.pending)} + ${tr("брак")} ${num(x.defected)}`),
     x.missing ? h("p", null, h("span", { class: "tag red" }, `${tr("Uzum сам пишет: недостача")} ${num(x.missing)}`)) : null,
+    x.short ? h("p", null, h("span", { class: "tag red" }, `${tr("Недосдача по накладным")} ${num(x.short)}`)) : null,
     x.price ? h("p", { class: "sub" }, `${tr("На сумму примерно")} ${num(x.gap * x.price)} ${tr("сум")}`) : null,
     x.proof.length ? h("details", null, h("summary", null, tr("Доказательства: накладные")), h("ul", null, x.proof.map((p) => h("li", null, p)))) : null);
   const paidCard = (x) => h("div", { class: "card" },

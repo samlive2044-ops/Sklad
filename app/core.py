@@ -49,7 +49,7 @@ class Forbidden(SkladError):
     pass
 
 
-VERSION = "7.4.1"  # shown by /start and on the supplies screen: one screenshot says what is deployed
+VERSION = "7.5"  # shown by /start and on the supplies screen: one screenshot says what is deployed
 
 
 # topics of the warehouse group, in the order they are created; the key is the kind of a notification
@@ -348,9 +348,14 @@ class Sklad(Boxes):
                            "WHERE doc_id=?", doc_id)["n"]
 
     def batch_prices(self, doc_id: int):
-        """The yuan are typed for the whole batch: one piece = the sum / pieces."""
+        """Every colour has its own yuan price (yuan); what was really paid is spread in proportion to them.
+        Batches without such prices (all before 7.5): one piece = the sum / pieces."""
         total, pieces = self.db.one("SELECT total_cny FROM docs WHERE id=?", doc_id)["total_cny"], self._pieces(doc_id)
-        if total and pieces:
+        worth = self.db.one("SELECT COALESCE(SUM(yuan*(COALESCE(done_qty,qty)+COALESCE(defect_qty,0))),0) n FROM doc_lines "
+                            "WHERE doc_id=?", doc_id)["n"]
+        if worth:
+            self.db.run("UPDATE doc_lines SET price_cny=ROUND(yuan*?,6) WHERE doc_id=?", total / worth if total else 1, doc_id)
+        elif total and pieces:
             self.db.run("UPDATE doc_lines SET price_cny=? WHERE doc_id=?", round(total / pieces, 6), doc_id)
 
     def batch_cost(self, doc_id: int):
@@ -628,10 +633,11 @@ class Sklad(Boxes):
             cards.setdefault(r["product_id"], r)
 
         named = {r["grp"]: r for r in self.db.q("SELECT * FROM card_names")}
+        temps = {r["id"]: r["temp"] for r in self.db.q("SELECT id, temp FROM products WHERE temp<>''")}
 
         def names(pid: int) -> dict:
             c = cards.get(pid, {})
-            group = f"u{c['shop_id']}-{c['uz_product']}" if c.get("uz_product") else f"p{pid}"
+            group = f"u{c['shop_id']}-{c['uz_product']}" if c.get("uz_product") else temps.get(pid) or f"p{pid}"
             own = named.get(group, {})
             return {"group": group, "card": own.get("ru") or c.get("uz_title") or "",
                     "card_uz": own.get("uz") or c.get("uz_title_uz") or "",
@@ -658,7 +664,8 @@ class Sklad(Boxes):
                 "sold60": (uzum[pid]["sold60"] or 0) if pid in uzum else 0,
                 "sold_all": (uzum[pid]["sold_all"] or 0) if pid in uzum else 0,
                 **names(pid),
-                "category": p["category"], "min_qty": p["min_qty"], "per_box": p["per_box"] or 0, "cell": ", ".join(cells.get(pid, [])),
+                "category": p["category"], "min_qty": p["min_qty"], "per_box": p["per_box"] or 0, "full_box": p["full_box"] or 0,
+                "temp": p["temp"] or "", "cell": ", ".join(cells.get(pid, [])),
                 "places": ", ".join(places.get(pid, [])),
                 "good": have, "reserve": res, "available": have - res, "inbound": coming,
                 "outbound": leaving.get(pid, 0), "defect": bad.get(pid, 0),
@@ -753,7 +760,7 @@ class Sklad(Boxes):
         if not d:
             raise SkladError("Операция не найдена")
         d["lines"] = self.db.q("SELECT l.id, l.doc_id, l.product_id, l.qty, l.done_qty, l.defect_qty, l.bucket, "
-                               "l.price_cny, l.cargo_usd, l.cost, p.name, p.article, p.barcode FROM doc_lines l "
+                               "l.price_cny, l.yuan, l.cargo_usd, l.cost, p.name, p.article, p.barcode, p.temp FROM doc_lines l "
                                "JOIN products p ON p.id=l.product_id WHERE l.doc_id=? ORDER BY l.id", d["id"])
         d.pop("client_key", None)
         d.pop("partner_id", None)
@@ -993,7 +1000,7 @@ class Sklad(Boxes):
                         note += f", брак {bad}"
                     if short > 0:
                         note += f", не хватает {short}"
-                        rest.append((l["product_id"], short, l.get("price_cny") or 0))
+                        rest.append((l["product_id"], short, l.get("price_cny") or 0, l["yuan"] or 0))
                     elif short < 0:
                         note += f", лишних {-short}"
                     notes.append(note)
@@ -1006,11 +1013,15 @@ class Sklad(Boxes):
                     ordered = sum(l["qty"] for l in d["lines"])
                     paid = self.db.one("SELECT total_cny FROM docs WHERE id=?", d["id"])["total_cny"] or 0
                     part = round(paid * sum(r[1] for r in rest) / ordered, 4) if ordered else 0
+                    worth = sum(l["qty"] * (l["yuan"] or 0) for l in d["lines"])
+                    if worth:
+                        part = round(paid * sum(r[1] * r[3] for r in rest) / worth, 4)
                     self.db.run("UPDATE docs SET rate_cny=?, rate_usd=?, total_cny=?, card=?, batch_no=?, ordered=?, shot=? WHERE id=?",
                                 d["rate_cny"], d["rate_usd"], part, d["card"], d["batch_no"], d["ordered"], d["shot"], new_id)
                     self.db.run("UPDATE docs SET total_cny=? WHERE id=?", round(paid - part, 4), d["id"])
-                    for pid, qty, cny in rest:
-                        self.db.run("INSERT INTO doc_lines(doc_id,product_id,qty,price_cny) VALUES(?,?,?,?)", new_id, pid, qty, cny)
+                    self.db.run("UPDATE docs SET fresh=?, auto_take=?, auto_by=? WHERE id=?", d["fresh"], d["auto_take"], d["auto_by"], new_id)
+                    for pid, qty, cny, yuan in rest:
+                        self.db.run("INSERT INTO doc_lines(doc_id,product_id,qty,price_cny,yuan) VALUES(?,?,?,?,?)", new_id, pid, qty, cny, yuan)
                     notes.append(f"Недостающее остаётся в пути: поставка №{new_id}")
                 message = f"📦 Товар прибыл · {self.title(d)} → {d['warehouse']}\n" + "\n".join(notes[:15]) + f"\nПринял: {who}"
             elif kind in ("ship", "transfer") and action == "send":
